@@ -1504,7 +1504,7 @@ func build_ui() -> void:
 	coverage_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	coverage_label.autowrap_mode = TextServer.AUTOWRAP_OFF
 	map_ui.append(efficiency)
-	var counter_column := hud_column(Control.PRESET_TOP_LEFT, Vector2(49, 21), 97)
+	var counter_column := hud_column(Control.PRESET_TOP_LEFT, Vector2(49, 25), 100)
 	var counter_box := panel(counter_column, true)
 	frame_counter = counter_box.get_parent() as PanelContainer
 	frame_counter.add_theme_stylebox_override("panel", top_hud_chip())
@@ -1677,7 +1677,7 @@ func build_ui() -> void:
 		sidebar_buttons.append(shortcut)
 		map_ui.append(shortcut)
 	if not river_layout:
-		var quarry_corner := hud_column(Control.PRESET_TOP_RIGHT, Vector2(-129, 36), 26)
+		var quarry_corner := hud_column(Control.PRESET_TOP_RIGHT, Vector2(-131, 38), 26)
 		var quarry := button(quarry_corner, "", open_extraction_directory, 26)
 		quarry.icon = civic_art("pick")
 		quarry.expand_icon = true
