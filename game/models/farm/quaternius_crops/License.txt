@@ -1,0 +1,5 @@
+Ultimate Crops Pack by Quaternius
+Original source: https://quaternius.com/packs/ultimatecrops.html
+CC0 1.0 Universal: https://creativecommons.org/publicdomain/zero/1.0/
+GLB conversion: https://github.com/trebeljahr/quaternius-showcase/tree/main/public/glb/crops_pack
+Conversion license record: https://github.com/trebeljahr/quaternius-showcase/blob/main/LICENSES.md
