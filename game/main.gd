@@ -65,6 +65,7 @@ const REFINERY_ICONS := "res://game/ui/refinery-products.png"
 const CIVIC_ICON_IDS := {0: "land", 1: "hammer", 2: "pylon", 3: "wheat", 4: "gear", 5: "road", 9: "water", 10: "coin", 11: "oil", 12: "ore", 13: "bolt"}
 const DOCK_BUTTON_SIZE := Vector2(49, 48)
 const SIDEBAR_BUTTON_SIZE := Vector2(35, 31)
+const DOCK_BUTTON_GAP := 2
 var road_shortcut: Button
 
 const GOLD := Color("#efbd68")
@@ -1515,8 +1516,8 @@ func build_ui() -> void:
 	frame_counter_label.autowrap_mode = TextServer.AUTOWRAP_OFF
 	frame_counter_label.accessibility_name = "معدل الإطارات وزمن أطول إطار"
 
-	city_column = hud_column(Control.PRESET_BOTTOM_LEFT, Vector2(9, -6), 308)
-	field_column = hud_column(Control.PRESET_BOTTOM_RIGHT, Vector2(-275, -6), 266)
+	city_column = hud_column(Control.PRESET_BOTTOM_LEFT, Vector2(9, -4), 308)
+	field_column = hud_column(Control.PRESET_BOTTOM_RIGHT, Vector2(-269, -4), 266)
 	confirm_column = hud_column(Control.PRESET_BOTTOM_RIGHT, Vector2(-508, -12), 216)
 	confirm_bar = HBoxContainer.new()
 	confirm_bar.layout_direction = Control.LAYOUT_DIRECTION_RTL
@@ -1637,12 +1638,12 @@ func build_ui() -> void:
 	body.add_child(actions)
 
 	var city_dock := HBoxContainer.new()
-	city_dock.add_theme_constant_override("separation", 5)
+	city_dock.add_theme_constant_override("separation", DOCK_BUTTON_GAP)
 	var city_tools := HBoxContainer.new()
 	city_tools.add_child(city_dock)
 	city_column.add_child(city_tools)
 	var field_dock := HBoxContainer.new()
-	field_dock.add_theme_constant_override("separation", 5)
+	field_dock.add_theme_constant_override("separation", DOCK_BUTTON_GAP)
 	var field_tools := HBoxContainer.new()
 	field_tools.alignment = BoxContainer.ALIGNMENT_END
 	field_tools.add_child(field_dock)
@@ -1666,8 +1667,8 @@ func build_ui() -> void:
 	var system_corner := hud_column(Control.PRESET_TOP_LEFT, Vector2(9, 4), 32)
 	var menu_button := icon_button(system_corner, "", 4, func(): show_system("pause"), 33, false, true)
 	reference_face(menu_button, "settings", "القائمة", Vector2(32, 30))
-	var sidebar := hud_column(Control.PRESET_TOP_LEFT, Vector2(9, 54), SIDEBAR_BUTTON_SIZE.x)
-	sidebar.add_theme_constant_override("separation", 4)
+	var sidebar := hud_column(Control.PRESET_TOP_LEFT, Vector2(8, 51), SIDEBAR_BUTTON_SIZE.x)
+	sidebar.add_theme_constant_override("separation", 1)
 	var sidebar_art := ["mail", "trophy", "tasks", "stats"]
 	for n in sidebar_art.size():
 		var tab := 6 + n
