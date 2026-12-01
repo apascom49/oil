@@ -56,7 +56,7 @@ func animate(data: BasinEconomy, fraction: float, delta: float, truck: StreetMot
 	if now >= next_scan:
 		update_visible_fields()
 		next_scan = now + 150
-	var can_spawn: bool = not basin.camera_is_moving
+	var can_spawn: bool = not basin.camera_is_moving and basin.camera.size <= 38.0
 	for id: String in visible_fields:
 		if not basin.props.has(id):
 			continue
@@ -66,7 +66,15 @@ func animate(data: BasinEconomy, fraction: float, delta: float, truck: StreetMot
 			farmer = add_farmer(id, site)
 			can_spawn = false
 		if farmer == null:
+			var field: Dictionary = data.plots[id]
+			if data.is_seeding(field):
+				var progress := (float(field.seed_bed_seconds) + fraction) / BasinEconomy.SEED_BED_SECONDS
+				basin.show_crop_beds(id, mini(BEDS, floori(progress) + int(fposmod(progress, 1.0) >= .79)))
+			elif field.has("seed_bed_seconds") and int(field.get("growth", 0)) < 60:
+				basin.show_crop_beds(id, BEDS)
 			continue
+		farmer.visible = basin.camera.size <= 38.0
+		farmer.set_process(farmer.visible)
 		var plot: Dictionary = data.plots[id]
 		var motions := Vector2.ZERO
 		farmer.field_drop = 0.0
@@ -91,6 +99,7 @@ func animate(data: BasinEconomy, fraction: float, delta: float, truck: StreetMot
 func update_visible_fields() -> void:
 	visible_fields.clear()
 	var camera: Camera3D = basin.camera
+	var show_workers := camera.size <= 38.0
 	var area := get_viewport().get_visible_rect().grow(115.0)
 	for id: String in fields:
 		if basin.props.has(id):
@@ -99,7 +108,7 @@ func update_visible_fields() -> void:
 				visible_fields.append(id)
 	for id: String in farmers:
 		var worker: StreetMotion = farmers[id]
-		var on_screen := id in visible_fields
+		var on_screen := show_workers and id in visible_fields
 		worker.visible = on_screen
 		worker.set_process(on_screen)
 

@@ -2,8 +2,8 @@ class_name OfflineClock
 extends RefCounted
 
 const MAX_OFFLINE_SECONDS: int = 24 * 60 * 60
-const BATCH_SECONDS: int = 300
-const FRAME_BUDGET_USEC: int = 12000
+const BATCH_SECONDS: int = 2400
+const FRAME_BUDGET_USEC: int = 50000
 
 
 static func elapsed_seconds(checkpoint_utc: int, resume_utc: int) -> int:

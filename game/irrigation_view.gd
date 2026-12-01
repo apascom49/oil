@@ -11,6 +11,14 @@ const PIPE_HEIGHT := .24
 const PIPE_PORT_HEIGHT := .50
 const ROAD_SHOULDER := 1.15
 const PIPE_PICK_RADIUS := 12.0
+const INTAKE_MODEL := "res://game/models/civic/building_13_water_pump.glb"
+const INTAKE_WIDTH := 4.45
+const INTAKE_BASE_Y := -.69
+# Socket centers in the source mesh, before building_asset centers and scales it.
+const INTAKE_MESH_ORIGIN := Vector3(.185, -1.58, .545)
+const INTAKE_MESH_WIDTH := 9.07
+const SUCTION_PORTS := [Vector3(-1.72, -1.58, 4.60), Vector3(-.02, -1.58, 4.60)]
+const DISCHARGE_PORT := Vector3(4.50, -.85, -1.80)
 
 var basin: Node3D
 var pipe_mesh: Mesh
@@ -66,36 +74,38 @@ func build_intake(site: Node3D, details: bool) -> void:
 	site.add_child(works)
 	if details:
 		works.global_rotation = Vector3.ZERO
-	footing(works, Vector3(0, .105, 0), Vector2(3.5, 2.65))
-	var shed: Node3D = basin.building_asset(works, SHED, Vector3(-.50, .14, 0), 2.35)
-	basin.tune_materials(shed, Color("#b8ab94"))
-	var pump: Node3D = basin.building_asset(works, PUMP, Vector3(1.23, .15, .22 * bank), 1.05)
+	var pump: Node3D = basin.building_asset(works, INTAKE_MODEL, Vector3(0, INTAKE_BASE_Y, 0), INTAKE_WIDTH)
 	if pump != null:
-		pump.rotation.y = PI * .5
-	basin.tune_materials(pump, Color("#b7d1d1"))
-	if not details:
+		pump.rotation.y = 0.0 if bank > 0.0 else PI
+	if not details or pump == null:
 		return
-	var origin := Vector3(1.23, PIPE_HEIGHT, .62 * bank)
 	var river_distance := absf(WATERLINE - works.global_position.z)
-	var inlet_x := origin.x
+	var inlet_x := (intake_socket(SUCTION_PORTS[0], bank).x + intake_socket(SUCTION_PORTS[1], bank).x) * .5
+	var midpoint := inlet_x
 	for bridge_x: float in basin.bridge_positions():
 		var from_bridge := works.global_position.x + inlet_x - bridge_x
 		if absf(from_bridge) < 2.0:
 			inlet_x += (2.0 if from_bridge >= 0.0 else -2.0) - from_bridge
 			break
-	var spout_z := (river_distance - .75) * bank
-	var inlet_depth := -.44 - works.global_position.y
-	var points: Array[Vector3] = [
-		Vector3(inlet_x, inlet_depth, spout_z),
-		Vector3(inlet_x, .31, spout_z),
-		Vector3(inlet_x, .23, 1.5 * bank),
-		Vector3(origin.x, .23, 1.5 * bank),
-		origin,
-	]
-	var intake_pipes := PackedVector4Array()
-	collect_pipe(intake_pipes, round_corners(points), .58)
-	var pickup := render_pipe(works, intake_pipes, inactive_material)
+	var spout_z := (river_distance - .58) * bank
+	var inlet_depth := -.98 - works.global_position.y
+	var suction := PackedVector4Array()
+	for port: Vector3 in SUCTION_PORTS:
+		var socket := intake_socket(port, bank)
+		var end_z := bank * maxf(spout_z * bank, socket.z * bank + .55)
+		var points: Array[Vector3] = [
+			Vector3(socket.x + inlet_x - midpoint, inlet_depth, end_z),
+			Vector3(socket.x, socket.y - .20, socket.z),
+			socket + Vector3.UP * .025,
+		]
+		collect_pipe(suction, round_corners(points), .31)
+	var pickup := render_pipe(works, suction, inactive_material)
 	register_intake_flow(site, pickup)
+
+
+func intake_socket(port: Vector3, bank: float) -> Vector3:
+	var local := (port - INTAKE_MESH_ORIGIN) * (INTAKE_WIDTH / INTAKE_MESH_WIDTH)
+	return Vector3(local.x * bank, INTAKE_BASE_Y + local.y, local.z * bank)
 
 
 func build_tank(site: Node3D) -> void:
@@ -265,21 +275,27 @@ func clear_geometry(root: Node3D) -> void:
 
 func make_connection(data: BasinEconomy, source: String, target: String, used: Dictionary = {},
 		junction: Dictionary = {}, supply: PackedVector4Array = PackedVector4Array()) -> PackedVector4Array:
-	var origin: Vector3 = basin.center(source)
+	var origin: Vector3 = basin.building_position(data, source)
 	var destination: Vector3 = basin.building_position(data, target)
 	var source_is_pump: bool = data.plots[source].kind == "intake"
 	var target_kind: String = data.plots[target].kind
-	var target_is_field := target_kind in ["field", "cornfield"]
+	var target_is_field := target_kind in BasinEconomy.CROP_KINDS
 	var field_edge: Vector2 = basin.farm_size(data, target) * .5
 	var farmland_rotation := int(data.plots[target].get("facing", 0)) * PI * .5 if target_is_field else 0.0
 	if posmod(roundi(farmland_rotation / (PI * .5)), 2) != 0:
 		field_edge = Vector2(field_edge.y, field_edge.x)
 	var bed_step: float = basin.FARM_BED_SPACING.x * (field_edge.x * 2.0 / basin.FARM_FIELD_SIZE.x)
-	var a := origin + Vector3(1.23, PIPE_HEIGHT, 0.0) if source_is_pump else origin + Vector3(.66, PIPE_HEIGHT, .40)
+	var bank := 1.0 if origin.z < WATERLINE else -1.0
+	var port := origin + intake_socket(DISCHARGE_PORT, bank)
+	var a := Vector3(port.x + bank * 1.02, PIPE_HEIGHT, port.z) if source_is_pump else origin + Vector3(.66, PIPE_HEIGHT, .40)
 	var b := destination + Vector3(field_edge.x + .06, PIPE_HEIGHT, field_edge.y + .06).rotated(Vector3.UP, farmland_rotation) if target_is_field else destination + Vector3(-.66, PIPE_HEIGHT, -.40)
-	var route := plot_edge_route(a, b, origin, destination) if junction.is_empty() else branch_route(junction_position(junction), b, destination, data)
+	var route := plot_edge_route(a, b, origin, destination, bank if source_is_pump else 1.0) if junction.is_empty() else branch_route(junction_position(junction), b, destination, data)
 	var pipes := PackedVector4Array()
-	collect_ground_route(pipes, round_corners(route), .42 if source_is_pump else .36, data, used)
+	if source_is_pump and junction.is_empty():
+		var lead: Array[Vector3] = [port + Vector3.UP * .025, port - Vector3.UP * .23,
+			Vector3(port.x + bank * .71, port.y - .23, port.z), a]
+		collect_pipe(pipes, round_corners(lead), .22, used)
+	collect_ground_route(pipes, round_corners(route), .22 if source_is_pump and junction.is_empty() else .36, data, used)
 	supply.append_array(pipes)
 	# A field has a compact manifold and a drip line down each pair of beds.
 	if target_is_field:
@@ -333,8 +349,8 @@ func bridge_rack_x(from_x: float, to_x: float) -> float:
 	return span_x + 1.04
 
 
-func plot_edge_route(a: Vector3, b: Vector3, origin: Vector3, target: Vector3) -> Array[Vector3]:
-	var from_edge := Vector3(origin.x + 3.27, a.y, a.z)
+func plot_edge_route(a: Vector3, b: Vector3, origin: Vector3, target: Vector3, source_side := 1.0) -> Array[Vector3]:
+	var from_edge := Vector3(origin.x + source_side * 3.27, a.y, a.z)
 	var to_edge := Vector3(target.x + (3.27 if b.x >= target.x else -3.27), b.y, b.z)
 	# Cross only on a bridge. Use its outer curb as a pipe rack over the water.
 	if (origin.z < WATERLINE) != (target.z < WATERLINE):

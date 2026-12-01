@@ -8,11 +8,23 @@ const View = preload("res://game/basin_view.gd")
 const ClockScript = preload("res://offline_clock.gd")
 const CAIRO = preload("res://game/fonts/Cairo.ttf")
 const NATIVE_TITLE := "الذهب الأسود والحقول الخضراء"
+const SEED_NAMES := {
+	"apple": "تفاح", "orange": "برتقال",
+	"cucumber": "خيار",
+	"field": "قمح", "cornfield": "ذرة", "potato": "بطاطا", "tomato": "طماطم",
+	"carrot": "جزر", "cabbage": "ملفوف", "sunflower": "دوّار الشمس",
+}
 const NAMES := {
+	"apple": "حقل تفاح", "orange": "حقل برتقال",
+	"cucumber": "حقل خيار",
+	"fire_station": "مركز إطفاء",
 	"hub":"مستودع الإمداد", "pumpjack":"مضخة نفط", "tank":"خزان نفط خام", "refinery":"مصفاة النفط", "fuel_station":"محطة وقود",
 	"drill":"حفّارة عميقة", "solar":"ألواح شمسية", "diesel_generator":"محطة كهرباء", "wind_turbine":"مولّد رياح", "battery":"مخزن طاقة", "house":"بيت", "market":"سوق", "road":"طريق", "school":"مدرسة", "hospital":"مستشفى", "apartments":"عمارة سكنية", "park":"حديقة",
 	"intake":"مضخة النهر", "water_tank":"خزان ماء", "field":"حقل قمح", "cornfield":"حقل ذرة",
 	"grain_silo":"صومعة الحبوب", "workshop":"معمل", "tunnel":"نفق", "mine_site":"منجم المعادن", "oilfield_site":"حقل النفط",
+	"potato":"حقل بطاطا", "tomato":"حقل طماطم", "carrot":"حقل جزر", "cabbage":"حقل ملفوف", "sunflower":"حقل دوّار الشمس",
+	"cow_pen":"حظيرة الأبقار", "sheep_pen":"مرعى الأغنام", "horse_pen":"إسطبل الخيول",
+	"llama_pen":"مرعى اللاما", "zebra_pen":"مرعى الحمار الوحشي", "chicken_pen":"قنّ الدجاج",
 	"silo_iron":"مخزن الحديد", "silo_copper":"مخزن النحاس", "silo_gold":"مخزن الذهب", "silo_coal":"مخزن الفحم"
 }
 var town := Economy.new()
@@ -31,6 +43,17 @@ var ore_icons: Dictionary = {}
 var industry_overlay: ColorRect
 var industry_title: Label
 var industry_choices: Dictionary = {}
+var warehouse_page_row: HBoxContainer
+var warehouse_tabs: Dictionary = {}
+var warehouse_grids: Dictionary = {}
+var warehouse_amounts: Dictionary = {}
+var warehouse_page := "city"
+var pen_tool := ""
+var pen_edit_site := ""
+var pen_build_hint: Label
+var pen_first := Vector2.INF
+var industry_catalog: GridContainer
+var industry_controls: HBoxContainer
 var industry_inputs: Dictionary = {}
 var industry_storage: HBoxContainer
 var industry_residue: Label
@@ -56,6 +79,7 @@ var day_art: TextureRect
 var compact_power_label: Button
 var frame_counter: PanelContainer
 var frame_counter_label: Label
+var draw_counter_label: Label
 var last_frame_usec := 0
 var counter_update_usec := 0
 var longest_frame_usec := 0
@@ -154,7 +178,7 @@ var build_dragging := false
 var build_ground := Vector3.ZERO
 var build_drag_offset := Vector3.ZERO
 var pending_build_visual := ""
-const BUILD_CHOICES := ["house", "school", "workshop", "apartments", "market", "hospital", "park", "solar", "tank", "refinery", "fuel_station"]
+const BUILD_CHOICES := ["house", "apartments", "school", "hospital", "fire_station", "workshop", "park", "market", "solar", "tank", "refinery", "fuel_station"]
 const IRRIGATION_BUILD_TAB := 3
 const ENERGY_BUILD_TAB := 4
 const SILO_BUILD_TAB := 5
@@ -163,12 +187,9 @@ var build_tab := 0
 var build_card: PanelContainer
 var build_tabs: Array[Button] = []
 var build_pages: Array[Control] = []
-var catalog_entries: Array[Button] = []
-var catalog_page := 0
-var catalog_counter: Label
-var catalog_previous: Button
-var catalog_next: Button
-const CATALOG_PAGE_SIZE := 3
+var build_scroll: ScrollContainer
+var build_drawer: VBoxContainer
+var build_drawer_motion: Tween
 var build_tools: Dictionary = {}
 var build_confirm: HBoxContainer
 var build_confirm_action: Button
@@ -219,6 +240,7 @@ var pending_map_point := Vector2.ZERO
 var map_motion_pending := false
 var pinch_motion_pending := false
 var camera_moved_until := 0
+var city_render_scale := 1.0
 var map_ui: Array[Control] = []
 var last_network_preview := ""
 var last_preview_pipe: Dictionary = {}
@@ -236,7 +258,7 @@ func _ready() -> void:
 	river_layout = "--river-layout" in OS.get_cmdline_user_args()
 	var valley_city := "--valley-city" in OS.get_cmdline_user_args()
 	if valley_city:
-		save_path = "user://valley-city-v2.json"
+		save_path = "user://valley-city-v4.json"
 	if river_layout:
 		save_path = "user://river-town-v1.json"
 		selected = "9"
@@ -262,7 +284,11 @@ func _ready() -> void:
 		catchup = result.simulated_seconds
 		checkpoint = result.checkpoint_utc
 		if valley_city:
+			preload("res://game/valley_city.gd").densify_neighborhoods(town)
 			preload("res://game/valley_city.gd").add_solar_expansion(town)
+			preload("res://game/valley_city.gd").add_night_district(town)
+			preload("res://game/valley_city.gd").add_livestock_ranch(town)
+			preload("res://game/valley_city.gd").move_mine_to_northern_edge(town)
 		write_save(checkpoint)
 	elif valley_city:
 		preload("res://game/valley_city.gd").populate(town)
@@ -367,23 +393,29 @@ func _exit_tree() -> void:
 
 
 func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_WINDOW_FOCUS_OUT and ready_to_play:
+		reset_city_pointer()
 	if what == NOTIFICATION_APPLICATION_PAUSED and ready_to_play:
 		write_save()
 		backgrounded = true
 		ready_to_play = false
-		touches.clear()
-		mouse_active = false
-		road_dragging = false
-		camera_drag_captured = false
-		queued_camera_pan = Vector2.ZERO
-		map_motion_pending = false
-		pinch_motion_pending = false
-		pinching = false
+		reset_city_pointer()
 	elif what == NOTIFICATION_WM_CLOSE_REQUEST and ready_to_play:
 		write_save()
 	elif what == NOTIFICATION_APPLICATION_RESUMED and backgrounded:
 		backgrounded = false
 		resume_game()
+
+
+func reset_city_pointer() -> void:
+	touches.clear()
+	mouse_active = false
+	seed_drag = ""
+	seeded_sites.clear()
+	pinching = false
+	pinch_motion_pending = false
+	cancel_map_pointer()
+	road_dragging = false
 
 
 func resume_game() -> void:
@@ -421,6 +453,8 @@ func replay_offline(checkpoint: int, now: int) -> Dictionary:
 func _process(delta: float) -> void:
 	update_frame_counter()
 	finish_autosave()
+	if not ready_to_play or system_page != "" or extraction_page != "":
+		update_touch_render_scale(false)
 	if not ready_to_play or system_page != "":
 		return
 	if extraction_page != "":
@@ -437,6 +471,8 @@ func _process(delta: float) -> void:
 	flush_map_motion()
 	apply_camera_pan()
 	view.camera_is_moving = Time.get_ticks_msec() < camera_moved_until
+	update_touch_render_scale(Engine.max_fps == 120 and view.camera_is_moving
+		and not touches.is_empty() and (camera_drag_captured or pinching))
 	view.place_utility_alerts()
 	elapsed += delta
 	var had_city_tick := elapsed >= 1.0
@@ -460,6 +496,7 @@ func _process(delta: float) -> void:
 	view.animate_construction(town, elapsed)
 	view.town_life.animate_grain_truck(town, elapsed, delta)
 	view.town_life.animate_freight(town, elapsed, delta)
+	view.town_life.update_pedestrian_detail()
 	view.town_life.resolve_traffic(delta)
 	view.town_life.farm_workers.animate(town, elapsed, delta, view.town_life.grain_truck)
 	view.update_day_night(town.tick, elapsed)
@@ -475,6 +512,9 @@ func update_frame_counter() -> void:
 	if now < counter_update_usec:
 		return
 	frame_counter_label.text = "%d FPS  ·  %d ms" % [Engine.get_frames_per_second(), roundi(longest_frame_usec / 1000.0)]
+	draw_counter_label.text = "%d Draws  ·  %s Prims" % [
+		int(Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME)),
+		grouped_amount(int(Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME)))]
 	longest_frame_usec = 0
 	counter_update_usec = now + 500000
 
@@ -557,30 +597,25 @@ func reference_face(item: Button, art: String, caption: String, extent: Vector2)
 	item.set_meta("face", face)
 	for state in ["normal", "hover", "pressed", "hover_pressed", "disabled"]:
 		item.add_theme_stylebox_override(state, StyleBoxEmpty.new())
-	var hover := surface(Color.TRANSPARENT, Color("#b3a689"), 9, 0)
-	item.add_theme_stylebox_override("hover", hover)
 	item.button_down.connect(func(): face.self_modulate = Color("#bcbcbc"))
 	item.button_up.connect(func(): face.self_modulate = Color.WHITE)
 	style_button(item, false)
 
 
 func style_button(item: BaseButton, active: bool) -> void:
+	item.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
 	if item.has_meta("face"):
-		var outline := surface(Color.TRANSPARENT, GOLD, 9, 0)
-		item.add_theme_stylebox_override("normal", outline if active else StyleBoxEmpty.new())
+		item.add_theme_stylebox_override("normal", StyleBoxEmpty.new())
 		return
 	var tile: bool = item.get_meta("tile", false)
-	var idle := action_skin(tile, int(active))
+	var idle := action_skin(tile, 0)
 	item.add_theme_stylebox_override("normal", idle)
 	item.add_theme_stylebox_override("hover", idle)
 	item.add_theme_stylebox_override("pressed", action_skin(tile, 3))
 	item.add_theme_stylebox_override("hover_pressed", action_skin(tile, 3))
 	item.add_theme_stylebox_override("disabled", action_skin(tile, 2))
-	var focus := surface(Color.TRANSPARENT, GOLD, 9, 0)
-	focus.set_border_width_all(2)
-	item.add_theme_stylebox_override("focus", focus)
 	for key in ["font_color", "font_hover_color", "font_pressed_color", "font_focus_color"]:
-		item.add_theme_color_override(key, TEXT)
+		item.add_theme_color_override(key, Color("#ffe4ab") if active else TEXT)
 	item.add_theme_constant_override("outline_size", 2)
 	item.add_theme_color_override("font_outline_color", Color("#30251e"))
 	item.add_theme_color_override("font_disabled_color", TEXT)
@@ -599,8 +634,34 @@ func button(parent: Control, caption: String, action: Callable, height := 44, pr
 	return item
 
 
+func header_close(parent: Control, action: Callable) -> void:
+	var item := button(parent, "×", action, 20)
+	item.custom_minimum_size.x = 25
+	item.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	item.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	item.tooltip_text = "إغلاق"
+	item.accessibility_name = item.tooltip_text
+	item.add_theme_font_size_override("font_size", 17)
+	for state: String in ["normal", "hover", "pressed"]:
+		var fill := Color.TRANSPARENT if state == "normal" else Color("#485459")
+		var skin := surface(fill, Color.TRANSPARENT, 5, 0)
+		skin.content_margin_top = 0
+		skin.content_margin_bottom = 0
+		item.add_theme_stylebox_override(state, skin)
+	for key: String in ["font_color", "font_hover_color", "font_pressed_color", "font_focus_color"]:
+		item.add_theme_color_override(key, Color("#fff0d1"))
+
+
 func crop_icon(kind: String) -> Texture2D:
-	return load(CORN_ART) as Texture2D if kind == "cornfield" else game_icon(3)
+	if kind in ["apple", "orange"]:
+		return load("res://game/ui/crops/%s.svg" % kind) as Texture2D
+	if kind == "cucumber":
+		return load("res://game/ui/crops/cucumber.svg") as Texture2D
+	if kind == "cornfield":
+		return load(CORN_ART) as Texture2D
+	if kind in Economy.CROP_KINDS and kind != "field":
+		return load("res://game/ui/crops/%s.png" % kind)
+	return game_icon(3)
 
 
 func game_icon(index: int) -> Texture2D:
@@ -670,7 +731,10 @@ func resource_header(parent: Control) -> void:
 		row.add_theme_constant_override("separation", 4)
 		chip.add_child(row)
 		row.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-		picture(row, civic_art(art[n]), Vector2(16, 16))
+		var compact_icon := key in ["water", "oil", "crop", "power"]
+		var icon := picture(row, civic_art(art[n]), Vector2(16, 13 if compact_icon else 16))
+		if compact_icon:
+			icon.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 		var count := label(row, "", 11, TEXT)
 		count.text_direction = Control.TEXT_DIRECTION_LTR
 		count.autowrap_mode = TextServer.AUTOWRAP_OFF
@@ -836,11 +900,18 @@ func make_industry_panel(parent: Control) -> void:
 	industry_title.custom_minimum_size.y = 31
 	industry_title.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	industry_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var close := button(heading, "×", close_industry, 30)
-	close.custom_minimum_size.x = 31
-	close.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	header_close(heading, close_industry)
+
+	warehouse_page_row = HBoxContainer.new()
+	card.add_child(warehouse_page_row)
+	for page: String in ["city", "crops", "animals", "refinery"]:
+		var titles := {"city": "منتجات المدينة", "crops": "المحاصيل", "animals": "المواشي", "refinery": "المصفاة"}
+		var tab := button(warehouse_page_row, titles[page], select_warehouse_page.bind(page), 34)
+		tab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		warehouse_tabs[page] = tab
 
 	var catalog := GridContainer.new()
+	industry_catalog = catalog
 	catalog.columns = 5
 	catalog.add_theme_constant_override("h_separation", 5)
 	catalog.add_theme_constant_override("v_separation", 4)
@@ -874,6 +945,36 @@ func make_industry_panel(parent: Control) -> void:
 		quantity.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		industry_choices[kind] = [entry, quantity]
 
+	for page: String in ["city", "crops", "animals", "refinery"]:
+		var grid := GridContainer.new()
+		grid.columns = 4 if page == "city" else 3
+		grid.add_theme_constant_override("h_separation", 12)
+		grid.add_theme_constant_override("v_separation", 6)
+		card.add_child(grid)
+		warehouse_grids[page] = grid
+	for kind: String in Industry.RECIPES:
+		add_warehouse_row("city", kind, Industry.RECIPES[kind].name, product_icon(kind))
+	for kind: String in Economy.CROP_KINDS:
+		add_warehouse_row("crops", kind, NAMES[kind].trim_prefix("حقل "), crop_icon(kind))
+	add_warehouse_row("crops", "unclassified", "محاصيل غير مصنّفة")
+	add_warehouse_row("crops", "residue", "بقايا المحاصيل")
+	var animal_titles := {"cow_pen": "الأبقار", "sheep_pen": "الأغنام", "horse_pen": "الخيول",
+		"llama_pen": "اللاما", "zebra_pen": "الحمار الوحشي", "chicken_pen": "قنّ الدجاج"}
+	for kind: String in Economy.ANIMAL_PENS:
+		var job: Dictionary = Economy.ANIMAL_JOBS[kind]
+		var art := load("res://game/ui/warehouse/%s.png" % kind) as Texture2D
+		add_warehouse_row("animals", kind, animal_titles[kind], art, job.product)
+	var refinery_atlas := preload("res://game/ui/refinery-products.png")
+	var refinery_cell := refinery_atlas.get_size() / Vector2(4, 2)
+	var refinery_index := 0
+	for kind: String in Industry.PETROLEUM_PRODUCTS:
+		var art := AtlasTexture.new()
+		art.atlas = refinery_atlas
+		art.region = Rect2(Vector2(refinery_index % 4, refinery_index / 4) * refinery_cell, refinery_cell)
+		art.filter_clip = true
+		add_warehouse_row("refinery", kind, Industry.PETROLEUM_PRODUCTS[kind], art)
+		refinery_index += 1
+
 	industry_storage = HBoxContainer.new()
 	industry_storage.custom_minimum_size.y = 24
 	industry_storage.add_theme_constant_override("separation", 3)
@@ -887,12 +988,110 @@ func make_industry_panel(parent: Control) -> void:
 	industry_recipe_info = label(card, "", 12, INK)
 	industry_status = label(card, "", 12, Color("#5f5235"))
 	var controls := HBoxContainer.new()
+	industry_controls = controls
 	controls.add_theme_constant_override("separation", 6)
 	card.add_child(controls)
 	industry_start = button(controls, "تصنيع", commit_industry_recipe, 36, true)
 	industry_oil = icon_button(controls, "أنبوب النفط", 11, open_factory_oil, 36)
 	industry_stop = button(controls, "إيقاف الإنتاج", stop_industry_recipe, 36)
 	industry_sell = button(controls, "بيع وحدة", sell_industry_product, 36)
+
+
+func add_warehouse_row(page: String, kind: String, title: String, art: Texture2D = null, product := "") -> void:
+	var grid: GridContainer = warehouse_grids[page]
+	var tile := PanelContainer.new()
+	tile.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var raised := surface(Color("#faeacd"), Color("#fff7e3"), 11, 9)
+	raised.set_border_width_all(2)
+	raised.content_margin_top = 6
+	raised.content_margin_bottom = 7
+	raised.shadow_color = Color("#74502266")
+	raised.shadow_size = 3
+	raised.shadow_offset = Vector2(0, 2)
+	tile.add_theme_stylebox_override("panel", raised)
+	grid.add_child(tile)
+	var row := HBoxContainer.new()
+	row.custom_minimum_size.y = 67 if page == "animals" else 55
+	row.add_theme_constant_override("separation", 7)
+	tile.add_child(row)
+	var copy := VBoxContainer.new()
+	copy.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	copy.alignment = BoxContainer.ALIGNMENT_CENTER
+	row.add_child(copy)
+	var caption := label(copy, title, 13, Color("#392815"))
+	caption.autowrap_mode = TextServer.AUTOWRAP_OFF
+	var amount := label(copy, "", 12, Color("#785119"))
+	amount.autowrap_mode = TextServer.AUTOWRAP_OFF
+	warehouse_amounts[page + "/" + kind] = amount
+	if page == "animals":
+		tile.custom_minimum_size.x = 170
+		copy.custom_minimum_size.x = 80
+		caption.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		amount.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	if product != "":
+		var divider := HSeparator.new()
+		var line := StyleBoxLine.new()
+		line.color = Color("#c0a279")
+		divider.add_theme_stylebox_override("separator", line)
+		copy.add_child(divider)
+		var product_row := HBoxContainer.new()
+		copy.add_child(product_row)
+		var product_name := label(product_row, Economy.ANIMAL_JOBS[kind].name, 12, Color("#392815"))
+		product_name.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		product_name.autowrap_mode = TextServer.AUTOWRAP_OFF
+		product_name.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		var product_amount := label(product_row, "", 15, Color("#975d0b"))
+		product_amount.autowrap_mode = TextServer.AUTOWRAP_OFF
+		product_amount.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		warehouse_amounts[page + "/" + product] = product_amount
+	if art != null:
+		picture(row, art, Vector2(64, 64) if page == "animals" else Vector2(42, 42))
+	if page == "city":
+		var select := Button.new()
+		select.flat = true
+		select.accessibility_name = title
+		tile.add_child(select)
+		select.pressed.connect(select_industry_recipe.bind(kind))
+
+
+func select_warehouse_page(page: String) -> void:
+	warehouse_page = page
+	for key: String in warehouse_tabs:
+		style_button(warehouse_tabs[key], key == page)
+	refresh_industry_panel()
+
+
+func refresh_warehouse_amounts(page: String) -> void:
+	match page:
+		"city":
+			for kind: String in Industry.RECIPES:
+				warehouse_amounts["city/" + kind].text = str(town.industry.product_amount(town, kind))
+		"crops":
+			for kind: String in Economy.CROP_KINDS:
+				warehouse_amounts["crops/" + kind].text = str(town.crop_amount(kind))
+			warehouse_amounts["crops/unclassified"].text = str(town.unclassified_crops())
+			warehouse_amounts["crops/residue"].text = str(town.stock.crop_residue)
+		"animals", "refinery":
+			var totals := {}
+			for id: String in town.plots:
+				var kind: String = town.plots[id].kind
+				if page == "animals" and kind in Economy.ANIMAL_PENS and town.active(id):
+					totals[kind] = int(totals.get(kind, 0)) + 1
+					var herd_key := kind + "/herd"
+					totals[herd_key] = int(totals.get(herd_key, 0)) + Economy.herd_ages(town.plots[id]).size()
+				elif page == "refinery" and kind == "refinery":
+					for product: String in Industry.PETROLEUM_PRODUCTS:
+						totals[product] = int(totals.get(product, 0)) + town.refinery_product_amount(id, product)
+			if page == "animals":
+				for kind: String in Economy.ANIMAL_PENS:
+					warehouse_amounts["animals/" + kind].text = "%d مبنى · %d رأس" % [
+						int(totals.get(kind, 0)), int(totals.get(kind + "/herd", 0))]
+					var product: String = Economy.ANIMAL_JOBS[kind].product
+					if not product.is_empty():
+						warehouse_amounts["animals/" + product].text = str(town.stock[product])
+			else:
+				for product: String in Industry.PETROLEUM_PRODUCTS:
+					warehouse_amounts["refinery/" + product].text = str(totals.get(product, 0))
 
 
 func open_industry(id := "") -> void:
@@ -912,6 +1111,7 @@ func open_industry(id := "") -> void:
 	mouse_active = false
 	queued_camera_pan = Vector2.ZERO
 	cancel_map_pointer()
+	select_warehouse_page("city")
 	select_industry_recipe(industry_recipe)
 
 
@@ -930,6 +1130,21 @@ func refresh_industry_panel() -> void:
 	if not industry_overlay.visible:
 		return
 	var has_factory := industry_site != ""
+	var page := "city" if has_factory else warehouse_page
+	warehouse_page_row.visible = not has_factory
+	for key: String in warehouse_grids:
+		warehouse_grids[key].visible = not has_factory and key == page
+	industry_catalog.visible = has_factory
+	if not has_factory and page == "city":
+		refresh_warehouse_amounts(page)
+	industry_controls.visible = page == "city"
+	industry_recipe_info.visible = page == "city"
+	industry_status.visible = page == "city"
+	if page != "city":
+		industry_storage.hide()
+		industry_residue.hide()
+		refresh_warehouse_amounts(page)
+		return
 	var plot: Dictionary = town.plots[industry_site] if has_factory else {}
 	var recipe: Dictionary = Industry.RECIPES[industry_recipe]
 	var running: String = plot.get("recipe", "")
@@ -1040,9 +1255,7 @@ func make_refinery_panel(parent: Control) -> void:
 	title.custom_minimum_size.y = 31
 	title.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var close := button(heading, "×", close_refinery, 30)
-	close.custom_minimum_size.x = 31
-	close.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	header_close(heading, close_refinery)
 
 	refinery_status_label = label(card, "", 12, INK)
 	var products := GridContainer.new()
@@ -1190,7 +1403,25 @@ func show_build_materials(line: HBoxContainer, kind: String, icon_size: int, on_
 func refresh_catalog_materials() -> void:
 	for row: HBoxContainer in catalog_materials:
 		if row.get_parent().is_visible_in_tree():
-			show_build_materials(row, catalog_materials[row], 15, true)
+			show_build_materials(row, catalog_materials[row], 10, true)
+
+
+var drawer_skins: Dictionary = {}
+
+
+func drawer_skin(asset: String, corner: float) -> StyleBoxTexture:
+	if not drawer_skins.has(asset):
+		var style := StyleBoxTexture.new()
+		style.texture = load("res://game/ui/drawer/%s.png" % asset)
+		for side in [SIDE_LEFT, SIDE_TOP, SIDE_RIGHT, SIDE_BOTTOM]:
+			style.set_texture_margin(side, corner)
+			style.set_content_margin(side, 6 if asset == "panel" else 3)
+		drawer_skins[asset] = style
+	return drawer_skins[asset]
+
+
+func build_drawer_button_skin(active: bool, hover := false) -> StyleBoxTexture:
+	return drawer_skin("selected" if active else ("hover" if hover else "card"), 9)
 
 
 func build_list_entry(parent: Control, kind: String, art: Texture2D, action: Callable) -> Button:
@@ -1216,35 +1447,75 @@ func build_list_entry(parent: Control, kind: String, art: Texture2D, action: Cal
 
 
 func make_build_controls() -> void:
-	var card := panel(city_column)
-	build_card = card.get_parent() as PanelContainer
-	city_column.move_child(build_card, 0)
-	build_card.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
-	build_card.custom_minimum_size.x = 308
-	build_card.layout_direction = Control.LAYOUT_DIRECTION_RTL
-	build_card.add_theme_stylebox_override("panel", action_skin(false, 0))
+	build_drawer = hud_column(Control.PRESET_BOTTOM_LEFT, Vector2(0, -57), 221)
+	var frame := panel(build_drawer)
+	build_card = frame.get_parent() as PanelContainer
+	build_card.add_theme_stylebox_override("panel", drawer_skin("panel", 16))
 	build_card.hide()
-	var tab_row := HBoxContainer.new()
-	tab_row.add_theme_constant_override("separation", 3)
-	card.add_child(tab_row)
-	var captions := ["مبانٍ", "مناطق", "طرق", "مزرعة", "طاقة", "صوامع"]
-	for index in range(captions.size()):
-		build_tabs.append(button(tab_row, captions[index], func(): switch_build_tab(index), 34, index == 0))
+	var layout := HBoxContainer.new()
+	layout.add_theme_constant_override("separation", 7)
+	frame.add_child(layout)
+	var tab_row := VBoxContainer.new()
+	tab_row.add_theme_constant_override("separation", 4)
+	layout.add_child(tab_row)
+	var captions := ["مبانٍ", "مناطق", "طرق", "مزرعة", "طاقة", "صوامع", "حظائر"]
+	var symbols := [
+		preload("res://game/ui/buildings/house.png"), civic_art("land"), civic_art("road"),
+		civic_art("wheat"), civic_art("pylon"), preload("res://game/ui/drawer/mineral_store.svg"),
+		preload("res://game/ui/drawer/livestock.svg"),
+	]
+	for index in captions.size():
+		var tab := icon_button(tab_row, "", 0, func(): switch_build_tab(index), 29, index == 0, true)
+		tab.custom_minimum_size.x = 32
+		tab.vertical_icon_alignment = VERTICAL_ALIGNMENT_CENTER
+		tab.add_theme_constant_override("icon_max_width", 20)
+		tab.tooltip_text = captions[index]
+		tab.accessibility_name = captions[index]
+		tab.add_theme_stylebox_override("pressed", build_drawer_button_skin(true))
+		tab.icon = symbols[index]
+		build_tabs.append(tab)
+	var scroll := ScrollContainer.new()
+	build_scroll = scroll
+	scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_SHOW_NEVER
+	scroll.follow_focus = true
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.custom_minimum_size = Vector2(167, 261)
+	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	layout.add_child(scroll)
+	var card := VBoxContainer.new()
+	card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	card.layout_direction = Control.LAYOUT_DIRECTION_RTL
+	scroll.add_child(card)
+	var handle := button(build_card, "‹", close_menu, 27)
+	for state in ["normal", "hover", "pressed"]:
+		handle.add_theme_stylebox_override(state, drawer_skin("handle", 8))
+	handle.set_as_top_level(true)
+	handle.custom_minimum_size.x = 21
+	handle.tooltip_text = "إغلاق البناء"
+	handle.accessibility_name = handle.tooltip_text
+	build_drawer.item_rect_changed.connect(func():
+		handle.global_position = build_card.global_position + Vector2(build_card.size.x - 1, build_card.size.y * .5 - 13))
+	map_ui.append(handle)
 
 	var catalog := VBoxContainer.new()
 	catalog.add_theme_constant_override("separation", 3)
 	card.add_child(catalog)
 	build_pages.append(catalog)
-	var buildings := HBoxContainer.new()
+	var buildings := GridContainer.new()
+	buildings.columns = 2
+	buildings.layout_direction = Control.LAYOUT_DIRECTION_LTR
 	buildings.add_theme_constant_override("separation", 3)
 	catalog.add_child(buildings)
 	for kind: String in BUILD_CHOICES:
 		var price := int(Economy.TYPES[kind][0])
-		var entry := button(buildings, "", preview_build.bind(kind), 123, kind == "house")
-		entry.custom_minimum_size.x = 94
+		var entry := button(buildings, "", preview_build.bind(kind), 73)
+		entry.add_theme_stylebox_override("normal", build_drawer_button_skin(false))
+		entry.add_theme_stylebox_override("hover", build_drawer_button_skin(false, true))
+		entry.add_theme_stylebox_override("pressed", build_drawer_button_skin(true))
+		entry.custom_minimum_size.x = 78
 		entry.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
-		catalog_entries.append(entry)
 		entry.accessibility_name = "%s · $%d" % [NAMES[kind], price]
+		entry.tooltip_text = entry.accessibility_name
 		var content := VBoxContainer.new()
 		content.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		entry.add_child(content)
@@ -1260,24 +1531,8 @@ func make_build_controls() -> void:
 		thumbnail.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 		thumbnail.size_flags_vertical = Control.SIZE_EXPAND_FILL
 		content.add_child(thumbnail)
-		label(content, str(NAMES[kind]), 13, TEXT).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		label(content, "$%d" % price, 11, TEXT).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		catalog_materials[material_strip(content)] = kind
-
-	var page_row := HBoxContainer.new()
-	page_row.alignment = BoxContainer.ALIGNMENT_CENTER
-	catalog.add_child(page_row)
-	catalog_previous = button(page_row, "السابق", func(): show_catalog_page(catalog_page - 1), 30)
-	catalog_counter = label(page_row, "", 12, TEXT)
-	catalog_counter.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	catalog_next = button(page_row, "المزيد", func(): show_catalog_page(catalog_page + 1), 30)
-	for item: Button in [catalog_previous, catalog_next]:
-		item.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-		item.custom_minimum_size.x = 66
-	catalog_counter.autowrap_mode = TextServer.AUTOWRAP_OFF
-	catalog_counter.custom_minimum_size.x = 42
-	catalog_counter.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	show_catalog_page(0)
 
 	var zone_page := VBoxContainer.new()
 	card.add_child(zone_page)
@@ -1330,6 +1585,31 @@ func make_build_controls() -> void:
 		entry.add_theme_font_size_override("font_size", 12)
 	label(silo_page, "توصل شاحنة المنجم الخام إلى صومعة نوعه عبر الطريق.", 12, TEXT)
 
+	var pen_page := GridContainer.new()
+	pen_page.columns = 2
+	pen_page.add_theme_constant_override("h_separation", 4)
+	pen_page.add_theme_constant_override("v_separation", 4)
+	card.add_child(pen_page)
+	build_pages.append(pen_page)
+	var pen_tools := {
+		"fence": ["سياج", "res://game/ui/drawer/pen_fence.svg"],
+		"gate": ["بوابة", "res://game/ui/drawer/pen_gate.svg"],
+		"shelter": ["مأوى", "res://game/ui/drawer/livestock.svg"],
+		"erase": ["إزالة قطعة", "res://game/ui/planning_eraser.svg"],
+		"": ["إنهاء التعديل", "res://game/ui/drawer/pen_done.svg"],
+	}
+	for tool: String in pen_tools:
+		var item: Array = pen_tools[tool]
+		var entry := pen_icon(pen_page, item[0], item[1], choose_pen_tool.bind(tool))
+		if tool != "":
+			build_tools["pen_" + tool] = entry
+	pen_build_hint = label(pen_page, "", 11, TEXT)
+	for kind: String in Economy.ANIMAL_PENS:
+		var caption := "%s · \u2066$%d\u2069" % [NAMES[kind], Economy.TYPES[kind][0]]
+		pen_icon(pen_page, caption, "res://game/ui/warehouse/%s.png" % kind, preview_irrigation_build.bind(kind))
+	pen_icon(pen_page, "مجمّع المواشي", "res://game/ui/drawer/livestock.svg", func(): transact(
+		func(): return town.build_livestock_complex(selected)))
+
 	var center := hud_column(Control.PRESET_CENTER_BOTTOM, Vector2(-160, -12), 320)
 	center.grow_vertical = Control.GROW_DIRECTION_BEGIN
 	build_confirm = construction_commands(center)
@@ -1372,21 +1652,23 @@ func construction_commands(parent: Control) -> HBoxContainer:
 	return row
 
 
-func show_catalog_page(index: int) -> void:
-	var page_count := ceili(float(catalog_entries.size()) / CATALOG_PAGE_SIZE)
-	catalog_page = clampi(index, 0, page_count - 1)
-	var start := catalog_page * CATALOG_PAGE_SIZE
-	for entry_index in range(catalog_entries.size()):
-		catalog_entries[entry_index].visible = entry_index >= start and entry_index < start + CATALOG_PAGE_SIZE
-	catalog_counter.text = "%d / %d" % [catalog_page + 1, page_count]
-	catalog_previous.disabled = catalog_page == 0
-	catalog_next.disabled = catalog_page == page_count - 1
-	refresh_catalog_materials()
+func pen_icon(parent: Control, caption: String, path: String, action: Callable) -> Button:
+	var item := button(parent, "", action, 48)
+	item.custom_minimum_size.x = 70
+	item.icon = load(path) as Texture2D
+	item.expand_icon = true
+	item.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	item.add_theme_constant_override("icon_max_width", 38)
+	item.tooltip_text = caption
+	item.accessibility_name = caption
+	return item
 
 
 func switch_build_tab(index: int) -> void:
+	clear_pen_tool()
 	clear_draft()
 	build_tab = index
+	build_scroll.set_deferred("scroll_vertical", 0)
 	zone_brush = "road" if index == 2 else "off"
 	refresh()
 
@@ -1395,14 +1677,24 @@ func refresh_build_controls(planning_confirm: bool) -> void:
 	var active := menu_open and mode == 1
 	build_confirm.visible = active and pending_build != ""
 	road_confirm.visible = active and zone_brush == "road" and road_started and not road_dragging
-	build_card.visible = active and pending_build == "" and not planning_confirm and not road_confirm.visible
+	var show_drawer := active and pending_build == "" and not planning_confirm and not road_confirm.visible
+	if show_drawer != build_card.visible:
+		if build_drawer_motion != null:
+			build_drawer_motion.kill()
+		build_card.visible = show_drawer
+		if show_drawer:
+			build_drawer.position.x = -build_card.size.x
+			build_drawer_motion = create_tween()
+			build_drawer_motion.tween_property(build_drawer, "position:x", 0.0, .19).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
 	if build_card.visible:
 		for index in range(build_pages.size()):
 			build_pages[index].visible = index == build_tab
-			style_button(build_tabs[index], index == build_tab)
+			build_tabs[index].add_theme_stylebox_override("normal", build_drawer_button_skin(index == build_tab))
+			build_tabs[index].add_theme_stylebox_override("hover", build_drawer_button_skin(index == build_tab, true))
 		refresh_catalog_materials()
 		for key: String in build_tools:
-			style_button(build_tools[key], key == zone_brush and not pan_tool)
+			var active_tool := key == "pen_" + pen_tool if key.begins_with("pen_") else key == zone_brush and not pan_tool
+			style_button(build_tools[key], active_tool)
 		style_button(road_pan_action, pan_tool)
 		if build_tab == 1:
 			zone_tool_hint.text = "اختَر نوع المنطقة، وبعدها اسحب على الأرض." if zone_brush == "off" else "اسحب على الأراضي الفارغة يم شارع متصل."
@@ -1449,6 +1741,8 @@ func build_ui() -> void:
 	cairo_bold.base_font = CAIRO
 	cairo_bold.variation_opentype = {0x77676874: 700}
 	arabic_theme.default_font = cairo_bold
+	for button_type: String in ["Button", "CheckButton", "CheckBox", "MenuButton", "OptionButton"]:
+		arabic_theme.set_stylebox("focus", button_type, StyleBoxEmpty.new())
 	frame.theme = arabic_theme
 	view.make_utility_alerts(frame, game_icon(5), game_icon(13))
 
@@ -1486,9 +1780,12 @@ func build_ui() -> void:
 
 	var speed := button(clock_row, "", Callable(), 21)
 	reference_face(speed, "speed", "تسريع الوقت", Vector2(23, 23))
+	speed.add_theme_stylebox_override("hover", StyleBoxEmpty.new())
+	speed.gui_input.connect(func(event: InputEvent):
+		if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and not event.pressed:
+			speed.release_focus())
 	speed.pressed.connect(func():
 		Engine.time_scale = 1.0 if Engine.time_scale > 1.0 else 2.0
-		style_button(speed, Engine.time_scale > 1.0)
 		speed.tooltip_text = "سرعة الوقت ×%d" % int(Engine.time_scale))
 	var efficiency := hud_column(Control.PRESET_TOP_LEFT, Vector2(49, 6), 100)
 	coverage_meter = ProgressBar.new()
@@ -1515,6 +1812,11 @@ func build_ui() -> void:
 	frame_counter_label.text_direction = Control.TEXT_DIRECTION_LTR
 	frame_counter_label.autowrap_mode = TextServer.AUTOWRAP_OFF
 	frame_counter_label.accessibility_name = "معدل الإطارات وزمن أطول إطار"
+	draw_counter_label = label(counter_box, "", 8, MUTED)
+	draw_counter_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	draw_counter_label.text_direction = Control.TEXT_DIRECTION_LTR
+	draw_counter_label.autowrap_mode = TextServer.AUTOWRAP_OFF
+	draw_counter_label.accessibility_name = "عدد أوامر الرسم والعناصر الهندسية"
 
 	city_column = hud_column(Control.PRESET_BOTTOM_LEFT, Vector2(9, -4), 308)
 	field_column = hud_column(Control.PRESET_BOTTOM_RIGHT, Vector2(-269, -4), 266)
@@ -1552,21 +1854,7 @@ func build_ui() -> void:
 	page_title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	page_title.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	page_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var close := button(title_row, "×", close_menu, 31)
-	close.custom_minimum_size.x = 29
-	close.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-	close.add_theme_font_size_override("font_size", 20)
-	for state in ["normal", "hover", "pressed"]:
-		var fill := Color.TRANSPARENT if state != "pressed" else GOLD
-		var close_skin := surface(fill, Color.TRANSPARENT, 6, 3)
-		close_skin.content_margin_top = 0
-		close_skin.content_margin_bottom = 0
-		close.add_theme_stylebox_override(state, close_skin)
-	for state in ["font_color", "font_hover_color", "font_focus_color"]:
-		close.add_theme_color_override(state, Color("#fff0c9"))
-	close.add_theme_color_override("font_pressed_color", INK)
-	close.tooltip_text = "إغلاق القائمة"
-	close.accessibility_name = close.tooltip_text
+	header_close(title_row, close_menu)
 
 	action_scroll = ScrollContainer.new()
 	action_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
@@ -1669,6 +1957,14 @@ func build_ui() -> void:
 	reference_face(menu_button, "settings", "القائمة", Vector2(32, 30))
 	var sidebar := hud_column(Control.PRESET_TOP_LEFT, Vector2(8, 51), SIDEBAR_BUTTON_SIZE.x)
 	sidebar.add_theme_constant_override("separation", 1)
+	var shortcut_row := HBoxContainer.new()
+	hud.add_child(shortcut_row)
+	shortcut_row.position = Vector2(8, 64)
+	shortcut_row.hide()
+	build_card.visibility_changed.connect(func():
+		shortcut_row.visible = build_card.visible
+		for shortcut in sidebar_buttons:
+			shortcut.reparent(shortcut_row if build_card.visible else sidebar, false))
 	var sidebar_art := ["mail", "trophy", "tasks", "stats"]
 	for n in sidebar_art.size():
 		var tab := 6 + n
@@ -1752,14 +2048,7 @@ func build_system_ui(frame: Control) -> void:
 	system_title = label(head, "", 17, Color("#fff0c9"))
 	system_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	system_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var close := button(head, "×", back_system, 29)
-	close.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-	close.custom_minimum_size.x = 30
-	close.add_theme_font_size_override("font_size", 21)
-	close.add_theme_color_override("font_color", TEXT)
-	close.add_theme_color_override("font_hover_color", TEXT)
-	for state in ["normal", "hover", "focus"]:
-		close.add_theme_stylebox_override(state, StyleBoxEmpty.new())
+	header_close(head, back_system)
 	system_body = HBoxContainer.new()
 	system_body.add_theme_constant_override("separation", 10)
 	card.add_child(system_body)
@@ -1836,7 +2125,7 @@ func show_system(page: String) -> void:
 			for rate: int in FRAME_RATE_LIMITS:
 				frame_rates.append("تلقائي" if rate == 0 else "\u2066%d\u2069 إطار/ث" % rate)
 			graphics_setting(options, "حدّ الإطارات", frame_rates, FRAME_RATE_LIMITS.find(saved_frame_rate()), set_frame_rate)
-			graphics_setting(options, "عداد الإطارات", ["ظاهر", "مخفي"], 0 if frame_counter.visible else 1, set_frame_counter)
+			graphics_setting(options, "إحصاءات الفريمات والرسم", ["ظاهر", "مخفي"], 0 if frame_counter.visible else 1, set_frame_counter)
 		"new":
 			label(options, "تبدأ من جديد. يبقى الحفظ اليدوي متاحًا.", 14, INK)
 			system_button(options, "بدء لعبة جديدة", 4, reset_city, true)
@@ -1985,10 +2274,24 @@ func apply_quality(index: int) -> void:
 	var quality := clampi(index, 0, 2)
 	var viewport := get_viewport()
 	viewport.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR
-	viewport.scaling_3d_scale = [.6, .85, 1.0][quality]
+	city_render_scale = [.6, .85, 1.0][quality]
+	update_touch_render_scale(false)
 	viewport.msaa_3d = Viewport.MSAA_2X if quality == 2 else Viewport.MSAA_DISABLED
 	viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA if quality == 1 else Viewport.SCREEN_SPACE_AA_DISABLED
 	view.set_lighting_quality(quality)
+
+
+func update_touch_render_scale(fast_drag: bool) -> void:
+	var viewport := get_viewport()
+	var target := city_render_scale * .5 if fast_drag else city_render_scale
+	if not mobile_input and viewport.scaling_3d_mode == Viewport.SCALING_3D_MODE_BILINEAR:
+		var window_size := Vector2(get_window().size)
+		var pixels := window_size.x * window_size.y
+		if pixels > 0.0:
+			var render_budget := 1104.0 * 621.0
+			target = maxf(.25, target * minf(1.0, sqrt(render_budget / pixels)))
+	if not is_equal_approx(viewport.scaling_3d_scale, target):
+		viewport.scaling_3d_scale = target
 
 
 func set_quality(index: int) -> void:
@@ -2085,6 +2388,7 @@ func close_menu() -> void:
 
 
 func reset_tools() -> void:
+	clear_pen_tool()
 	extraction_directory = false
 	zone_brush = "off"
 	build_tab = 0
@@ -2179,6 +2483,34 @@ func building_requirements(id: String) -> String:
 	var demand := int(Economy.TYPES.get(kind, [0, 0])[1])
 	if kind != "road" and kind != "hub":
 		lines.append("الطريق واصل." if accessible else "يحتاج شارعًا متصلًا بالإمداد.")
+	if kind in Economy.ANIMAL_JOBS:
+		var job: Dictionary = Economy.ANIMAL_JOBS[kind]
+		if plot.has("pen_pieces"):
+			lines.append("الحظيرة جاهزة." if not Economy.pen_boundary(plot).is_empty()
+				else "أغلق السياج ببوابة وضع مأوى داخله.")
+		var ages := Economy.herd_ages(plot)
+		var adults := ages.count(Economy.ANIMAL_GROWTH_TICKS)
+		lines.append("الحيوانات · %d بالغ · %d صغير" % [adults, ages.size() - adults])
+		lines.append("السعة · %d من %d" % [ages.size(), Economy.herd_capacity(plot)])
+		var sale: Dictionary = town.industry.jobs.get("livestock:" + id, {})
+		if not sale.is_empty():
+			if sale.get("queued", false):
+				lines.append("طلب النقل بانتظار انتهاء الرحلة الحالية.")
+			elif sale.phase == "delivery":
+				lines.append("الشاحنة تنقل الحيوان للسوق.")
+			elif sale.phase == "purchase":
+				lines.append("جاري إدخال الحيوان للحظيرة." if town.tick >= int(sale.arrival) else "شاحنة الشراء بالطريق.")
+			elif sale.phase == "purchase_return":
+				lines.append("وصل الحيوان والشاحنة راجعة للسوق.")
+			else:
+				lines.append("جاري تحميل الحيوان." if town.tick >= int(sale.arrival) else "شاحنة المواشي بالطريق.")
+		var remaining := int(plot.get("animal_work", 0))
+		if remaining > 0:
+			lines.append("%s · باقي %d ث" % [job.label, remaining])
+		elif plot.get("animal_job_done", false):
+			lines.append("الراعي خلّص العمل." if job.product == "" else "الدفعة جاهزة · +%d %s" % [job.amount, job.name])
+		if job.product != "":
+			lines.append("مخزون %s · %d" % [job.name, town.stock[job.product]])
 	if kind in ENERGY_BUILDINGS:
 		if accessible:
 			lines.append(energy_details(id))
@@ -2218,7 +2550,7 @@ func building_requirements(id: String) -> String:
 				lines.append(town.irrigation_status(id))
 			if kind == "water_tank" and not has_pipe(town.irrigation_pipes, id, 1):
 				lines.append("وصّل الخزان بمضخة النهر.")
-		"field", "cornfield":
+		"field", "cornfield", "potato", "tomato", "carrot", "cabbage", "sunflower", "cucumber", "apple", "orange":
 			if town.waiting_grain.has(id):
 				var collecting: bool = town.grain_trip.get("to", "") == id and town.tick >= town.grain_arrival_tick()
 				var amount := int(town.waiting_grain[id])
@@ -2232,7 +2564,7 @@ func building_requirements(id: String) -> String:
 				var planted_beds := floori(int(plot.seed_bed_seconds) / float(Economy.SEED_BED_SECONDS))
 				lines.append("البستاني يزرع · %d من %d" % [planted_beds, Economy.FARM_BED_COUNT])
 			elif town.can_plant(id):
-				lines.append("اختَر بذور قمح أو ذرة.")
+				lines.append("اختَر البذور من القائمة.")
 				if not has_pipe(town.irrigation_pipes, id, 1) and town.stock.water <= 0:
 					lines.append("وصّل الحقل بأنبوب ري.")
 			else:
@@ -2389,7 +2721,7 @@ func refresh(rebuild := true) -> void:
 		view.refresh_city_tick(town, selected)
 		return
 	var p: Dictionary = town.plots[selected]
-	var field_ready: bool = p.kind in ["field", "cornfield"] and town.active(selected)
+	var field_ready: bool = p.kind in Economy.CROP_KINDS and town.active(selected)
 	var planted: bool = p.get("planted", not p.get("automatic", false))
 	var harvest_queued := town.waiting_grain.has(selected)
 	crop_status.visible = mode == 3 and field_ready and planted
@@ -2510,6 +2842,7 @@ func refresh(rebuild := true) -> void:
 	else:
 		view.refresh_city_tick(town, selected)
 	var current_controls := "%s/%s/%s/%s/%s" % [p.kind, p.work == 0, planted, p.get("hold", false), p.get("paused", false)]
+	current_controls += "/%s" % (int(p.get("animal_work", 0)) > 0)
 	current_controls += "/%d/%s/%s/%s" % [purchase_state, link_target, pending_build, int(p.get("growth", 0)) >= 60]
 	current_controls += "/%s/%s" % [power_cut_mode, not power_cut_wire.is_empty()]
 	current_controls += "/%s/%s" % [harvest_queued, has_power_link(selected)]
@@ -2600,10 +2933,27 @@ func refresh(rebuild := true) -> void:
 
 			elif field_ready and not harvest_queued:
 				var ready := town.operating(selected)
-				add_seed_button("قمح", "field", ready)
-				add_seed_button("ذرة", "cornfield", ready)
+				var seeds := GridContainer.new()
+				seeds.columns = 2
+				seeds.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				seeds.add_theme_constant_override("h_separation", 5)
+				seeds.add_theme_constant_override("v_separation", 4)
+				actions.add_child(seeds)
+				for crop: String in SEED_NAMES:
+					add_seed_button(seeds, SEED_NAMES[crop], crop, ready)
+			elif p.kind in Economy.ANIMAL_JOBS:
+				var job: Dictionary = Economy.ANIMAL_JOBS[p.kind]
+				var busy := int(p.get("animal_work", 0)) > 0
+				var pen_job := button(actions, "الراعي يعمل…" if busy else job.label,
+					func(): transact(func(): return town.start_animal_job(selected)), 41, true)
+				pen_job.disabled = busy or not town.operating(selected)
+				if town.active(selected):
+					button(actions, "شراء حيوان · $%d" % Economy.FactorySupply.livestock_purchase_price(p.kind),
+						func(): transact(func(): return town.industry.schedule_livestock_sale(town, selected, true)), 34)
+					button(actions, "بيع حيوان", func(): transact(
+						func(): return town.industry.schedule_livestock_sale(town, selected)), 34)
 			elif p.kind == "grain_silo" and town.active(selected):
-				var sell := icon_button(actions, "بيع الحبوب", 10, func(): transact(func(): return town.sell("crop")), 40, true)
+				var sell := icon_button(actions, "بيع المحاصيل", 10, func(): transact(func(): return town.sell("crop")), 40, true)
 				sell.disabled = town.stock.crop <= 0
 			elif not farm_site:
 				button(actions, "تخطيط حقل", select_farm_brush, 40, true)
@@ -3393,11 +3743,11 @@ func select_at(position_value: Vector2) -> void:
 	refresh()
 
 
-func add_seed_button(caption: String, crop: String, ready: bool) -> void:
-	var item := icon_button(actions, caption, 3, func(): transact(func(): return town.plant(selected, crop)), 44)
+func add_seed_button(parent: Control, caption: String, crop: String, ready: bool) -> void:
+	var item := icon_button(parent, caption, 3, func(): transact(func(): return town.plant(selected, crop)), 40)
 	item.icon = crop_icon(crop)
 	item.custom_minimum_size.x = 102
-	item.tooltip_text = "اسحب البذور إلى الحقول" if ready else town.service_problem(selected)
+	item.tooltip_text = "$10 · الحصاد %d وحدة" % Economy.CROP_YIELDS[crop] if ready else town.service_problem(selected)
 	item.disabled = not ready
 	item.button_down.connect(func():
 		seed_drag = crop
@@ -3415,6 +3765,9 @@ func _input(event: InputEvent) -> void:
 	# Godot still sends the emulated mouse event to buttons and scroll containers.
 	if event.device == InputEvent.DEVICE_ID_EMULATION:
 		return
+	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT and not mobile_input:
+		if mouse_active or not touches.is_empty() or seed_drag != "":
+			reset_city_pointer()
 	if seed_drag != "":
 		handle_seed_input(event)
 		return
@@ -3852,13 +4205,16 @@ func grid_drag() -> bool:
 
 
 func release_pointer(at: Vector2) -> void:
+	if pen_tool != "" and menu_open and mode == 1 and not pointer_moved and at.distance_to(pointer_start) < 10:
+		edit_pen_at(at)
+		return
 	if build_drag():
 		if pointer_moved:
 			move_build_preview(at)
 		build_dragging = false
 	elif zone_drag():
 		if zone_brush == "agricultural" and not pointer_moved:
-			var id: String = view.pick(at)
+			var id: String = view.pick_building(at)
 			if id != "" and is_farm_plot(town.plots[id]):
 				selected = id
 				select_mode(3)
@@ -3874,6 +4230,52 @@ func release_pointer(at: Vector2) -> void:
 		elif town.plots.has(first_endpoint):
 			selected = first_endpoint
 		refresh()
+
+
+func choose_pen_tool(tool: String) -> void:
+	clear_draft()
+	clear_pen_tool()
+	pen_tool = tool
+	zone_brush = "off"
+	pen_build_hint.text = "اختَر حظيرة على الخريطة." if tool != "" else ""
+	refresh()
+
+
+func clear_pen_tool() -> void:
+	pen_tool = ""
+	pen_edit_site = ""
+	pen_first = Vector2.INF
+
+
+func edit_pen_at(at: Vector2) -> void:
+	if pen_edit_site == "":
+		var target: String = view.pick_building(at)
+		if target == "" or not view.props.has(target) or not town.plots[target].kind in Economy.ANIMAL_PENS or not town.active(target):
+			pen_build_hint.text = "اختَر حظيرة مكتملة على الخريطة."
+			return
+		pen_edit_site = target
+		selected = target
+	var site: Node3D = view.props[pen_edit_site][1]
+	var local := site.to_local(view.ground_at(at))
+	var point := Vector2(local.x, local.z).snapped(Vector2(.25, .25))
+	var edge := 3.5 if town.plots[selected].get("valley_ranch", false) else 3.0
+	var front := Economy.VALLEY_RANCH_FRONT if edge == 3.5 else edge
+	if absf(point.x) > edge or point.y < -edge or point.y > front:
+		pen_build_hint.text = "اختَر نقطة داخل حدود الحظيرة."
+		return
+	if pen_tool in ["fence", "gate"] and not pen_first.is_finite():
+		pen_first = point
+		pen_build_hint.text = "اختَر نهاية القطعة."
+		return
+	var start := pen_first if pen_first.is_finite() else point
+	if pen_tool in ["fence", "gate"] and start.distance_to(point) < .5:
+		pen_build_hint.text = "اختَر نهاية أبعد."
+		return
+	pen_first = Vector2.INF
+	var target := pen_edit_site
+	pen_edit_site = ""
+	transact(func(): return town.edit_pen_piece(target, pen_tool, start, point))
+	pen_build_hint.text = message.text
 
 
 func zone_drag() -> bool:
@@ -4039,6 +4441,7 @@ func cancel_draft() -> void:
 
 
 func preview_build(kind: String) -> void:
+	clear_pen_tool()
 	clear_draft()
 	pending_build = kind
 	var irrigation_build := kind in ["intake", "water_tank"]

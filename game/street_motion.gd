@@ -103,6 +103,17 @@ func prepare_field_work(model: Node3D) -> void:
 		torso_axis = (torso_basis.inverse() * Vector3.RIGHT).normalized()
 
 
+func carry_grip_world() -> Vector3:
+	if skeleton == null or field_hands.x < 0 or field_hands.y < 0:
+		return to_global(Vector3(0, .65, .29))
+	var left_hand := skeleton.get_bone_global_pose(field_hands.x).origin
+	var right_hand := skeleton.get_bone_global_pose(field_hands.y).origin
+	var grip := to_local(skeleton.to_global((left_hand + right_hand) * .5))
+	grip.y = clampf(grip.y, .53, .76)
+	grip.z = clampf(grip.z, .19, .39)
+	return to_global(grip)
+
+
 func set_vehicle_wheels(model: Node3D, parts: Array[String] = ["BackWheels", "FrontWheel_R", "FrontWheel_L"]) -> void:
 	for name_value: String in parts:
 		var wheel := model.find_child(name_value, true, false) as MeshInstance3D

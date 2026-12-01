@@ -6,6 +6,7 @@ uniform float sheet_row = 0.0;
 uniform float night_amount = 0.0;
 uniform vec4 frame_pixels = vec4(86.0, 24.0, 376.0, 437.0);
 uniform vec2 bed_center_pixels = vec2(278.0, 267.0);
+uniform bool standalone_bed = false;
 varying flat float plant_tint;
 
 void vertex() {
@@ -33,7 +34,7 @@ void fragment() {
 	// The center column is the stationary crop pose, aligned to the painted soil outline.
 	vec2 source_frame = (frame_pixels.xy + UV * frame_pixels.zw - vec2(14.0, 0.0)) / 512.0;
 	vec2 atlas_uv = (vec2(1.0, sheet_row) + source_frame) / vec2(3.0, 2.0);
-	vec4 plant = texture(bed_sheet, atlas_uv);
+	vec4 plant = texture(bed_sheet, standalone_bed ? UV : atlas_uv);
 	if (plant.a < 0.39) {
 		discard;
 	}

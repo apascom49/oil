@@ -6,5 +6,5 @@ if not exist "%ENGINE%" (
     pause
     exit /b 1
 )
-start "" "%ENGINE%" --path "%~dp0" --resolution 1280x720 -- --valley-city
+start "" "%ENGINE%" --path "%~dp0" --resolution 1280x720 --rendering-method mobile --rendering-driver vulkan -- --valley-city
 

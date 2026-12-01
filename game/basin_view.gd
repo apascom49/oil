@@ -11,13 +11,15 @@ const CAIRO = preload("res://game/fonts/Cairo.ttf")
 const CONSTRUCTION_SHADER = preload("res://game/materials/building_stage.gdshader")
 
 const CITY = "res://Asset Sources/buildings/GLB/"
-const DOWNTOWN = "res://game/models/downtown/Building_Small_1.gltf"
-const HOUSE_MODELS := ["House1.glb", "House2.glb"]
+const CIVIC := "res://game/models/civic/"
+var civic_palette: Dictionary = {}
+const HOUSE_MODELS := [CIVIC + "building_04_modern_villa.glb"]
 const APARTMENT_MODELS := [
-	"res://game/models/downtown/Building_Medium_2_001.gltf",
-	"res://game/models/downtown/Building_Large_2.gltf",
+	CIVIC + "building_02_modern_apartments.glb",
+	CIVIC + "building_03_glass_office_tower.glb",
 ]
 const FARM = "res://game/models/farm/"
+const AnimalPens = preload("res://game/animal_pens.gd")
 const NATURE = "res://game/models/nature/"
 const PROPS = "res://game/models/props/"
 const PAINTED_NATURE := "res://game/models/nature/painted_nature.png"
@@ -32,6 +34,7 @@ const SOIL = PROPS + "tilled-soil-tile.glb"
 const STAGED_CROPS := "res://game/models/farm/quaternius_crops/"
 const CROP_BED_SHEET := "res://game/models/farm/Crop Wind Frames.png"
 const CROP_BED_SHADER = preload("res://game/materials/crop_wind_preview.gdshader")
+const CROP_DISPLAY_SCALE := .88
 const FARM_BEDS := BasinEconomy.FARM_BED_GRID
 const FARM_FIELD_SIZE := Vector2(6.52, 6.52)
 const FARM_BED_SIZE := Vector2(1.98, 3.06)
@@ -67,16 +70,16 @@ const AVENUES := [-17.5, -3.5, 10.5, 17.5, 31.5]
 const CROSS_STREETS := [-28.0, -14.0, 0.0]
 const RIVER_Z := 17.25
 const CAMERA_MIN_SIZE := 16.0
-const CAMERA_MAX_SIZE := 58.0
+const CAMERA_MAX_SIZE := 38.0
 const DASH = "res://game/models/downtown/Decal_BrokenLine_Straight.gltf"
 const CORNER = "res://game/models/downtown/Street_Curve_2Lane.gltf"
 const INTERSECTION = "res://game/models/downtown/Street_4WayIntersection.gltf"
 const FLAT_STREET_ASSETS := [STREET, SIDEWALK, DASH, CORNER, INTERSECTION]
-const LANDSCAPE_CHUNK_SIZE := 21.0
+const LANDSCAPE_CHUNK_SIZE := 56.0
 const WORKER = "res://Asset Sources/men/GLB/Worker.glb"
 const SECOND_WORKER = "res://Asset Sources/women/GLB/Worker.glb"
 const WORKER_MODELS := [WORKER, SECOND_WORKER]
-const MINE_ENTRANCE := PROPS + "mine-entrance.glb"
+const MINE_ENTRANCE := CIVIC + "building_15_ore_mine_ridge.glb"
 const CREW_TRAVEL := .21
 const SHELL_START := .72
 const AMBER := Color("#d4a04c")
@@ -105,6 +108,7 @@ var preview_kind := ""
 var preview_materials: Dictionary = {}
 var preview_valid := false
 var construction_sites: Dictionary = {}
+var animated_animal_pens: Dictionary = {}
 var warmup: Node3D
 var prepared_crew: Dictionary = {}
 var starter_road: Node3D
@@ -119,6 +123,10 @@ var road_chunks := {}
 var road_chunk_sources := {}
 var sites := {}
 var props := {}
+var building_batches: Array[MultiMeshInstance3D] = []
+var batched_building_sources: Array[MeshInstance3D] = []
+var building_mesh_variants: Dictionary = {}
+var vertex_color_material: StandardMaterial3D
 var drawn_city: BasinEconomy
 var drawn_selection := ""
 var drawn_legacy_road := false
@@ -159,6 +167,9 @@ var district_texture: ImageTexture
 var district_signature := ""
 var relief := preload("res://game/meadow_relief.gd").new()
 var basin_material: ShaderMaterial
+var imported_ground_finish: ShaderMaterial
+var farm_walkway_finish: ShaderMaterial
+var imported_water_material: StandardMaterial3D
 var zone_fences: Node3D
 var fence_signature := ""
 var ground_materials := {}
@@ -204,6 +215,9 @@ func _ready() -> void:
 	environment.environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
 	environment.environment.ambient_light_color = Color("#e1ebef")
 	environment.environment.ambient_light_energy = .43
+	environment.environment.adjustment_enabled = true
+	environment.environment.adjustment_saturation = 1.13
+	environment.environment.adjustment_contrast = 1.035
 	add_child(environment)
 	var sun := DirectionalLight3D.new()
 	sun.rotation_degrees = Vector3(-37, 58, 0)
@@ -222,10 +236,13 @@ func _ready() -> void:
 	add_child(night_lighting)
 	add_child(relief)
 	apply_basin_ground()
-	if basin_material != null:
+	var imported_world := place_imported_world()
+	place_northern_ridge()
+	if not imported_world and basin_material != null:
 		relief.initialize(basin_material)
-	place_streets()
-	place_river()
+	place_streets(imported_world)
+	if not imported_world:
+		place_river()
 	models = Node3D.new()
 	add_child(models)
 	farm_paths.name = "FarmPaths"
@@ -250,7 +267,7 @@ func _ready() -> void:
 	add_child(camera)
 	camera.projection = Camera3D.PROJECTION_ORTHOGONAL
 	camera.far = 124.0
-	camera.size = 54
+	camera.size = 36
 	camera.position = Vector3(14.5, 44.5, 39.0)
 	camera.look_at(Vector3(4.2, 0, 8.0))
 	camera.current = true
@@ -269,7 +286,6 @@ func _ready() -> void:
 	zone_fences.name = "ExplorationBoundary"
 	add_child(zone_fences)
 	nature_atlas = load(PAINTED_NATURE) as Texture2D
-	place_riverside_trees()
 	if reference_layout:
 		place_extraction_fence()
 
@@ -282,14 +298,17 @@ func update_day_night(tick: int, fraction: float = 0.0) -> void:
 	if shown_night == night or (night > 0.0 and night < 1.0 and absf(shown_night - night) < .004):
 		return
 	shown_night = night
+	daylight.rotation_degrees.x = lerpf(-27.0, -37.0, night)
 	day_environment.background_color = Color("#28383a").lerp(Color("#101a2a"), night)
-	day_environment.ambient_light_color = Color("#dce8f1").lerp(Color("#9cb6dc"), night)
-	day_environment.ambient_light_energy = lerpf(.40, .41, night)
+	day_environment.ambient_light_color = Color("#ebe4da").lerp(Color("#9cb6dc"), night)
+	day_environment.ambient_light_energy = lerpf(.33, .41, night)
+	day_environment.adjustment_saturation = lerpf(1.02, 1.04, night)
+	day_environment.adjustment_contrast = lerpf(1.075, 1.035, night)
 	day_environment.glow_enabled = night_glow and night > .35
 	day_environment.glow_intensity = .34 * night
 	day_environment.glow_bloom = .04
-	daylight.light_color = Color("#ffdfb4").lerp(Color("#9bbaff"), night)
-	daylight.light_energy = lerpf(1.20, .31, night)
+	daylight.light_color = Color("#ffdbad").lerp(Color("#9bbaff"), night)
+	daylight.light_energy = lerpf(1.12, .31, night)
 	if basin_material != null:
 		basin_material.set_shader_parameter("night_amount", night)
 	if river_material != null:
@@ -348,23 +367,171 @@ func near_bridge(x: float, radius: float) -> bool:
 	return false
 
 
-func place_streets() -> void:
+func place_northern_ridge() -> void:
+	var edge := BasinEconomy.street_center(BasinEconomy.MAP_MIN).z
+	var ridge := Node3D.new()
+	ridge.name = "NorthernRidge"
+	add_child(ridge)
+	for row in range(2):
+		for index in range(24):
+			var x := -160.0 + index * 14.0 + row * 7.0
+			var height := .93 + row * .16 + .12 * sin(index * 2.1)
+			var depth := edge - 16.5 - row * 13.0 - 1.8 * sin(index * 1.7)
+			add_mine_rock(ridge, Vector3(x, -.30, depth),
+				Vector3(1.05, height, 1.05), index * 2.39 + row)
+	merge_static_subtree(ridge)
+	var stones: Array[Vector3] = []
+	var scatter := RandomNumberGenerator.new()
+	scatter.seed = 416
+	for index in range(36):
+		var x := -151.0 + index * 8.6 + scatter.randf_range(-3.1, 3.1)
+		var z := edge - scatter.randf_range(.7, 3.0)
+		for stone_index in scatter.randi_range(2, 5):
+			stones.append(Vector3(x + scatter.randf_range(-1.45, 1.45), .04, z + scatter.randf_range(-.8, .55)))
+	place_gravel_stones(ridge, stones, 415)
+
+
+func place_gravel_stones(parent: Node3D, points: Array[Vector3], seed_value: int) -> void:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = seed_value
+	var rock_scene := preload("res://game/models/city_lod/Rock_Medium_2.glb")
+	var sample := rock_scene.instantiate()
+	var source := sample.find_child("Rock_Medium_2", true, false) as MeshInstance3D
+	if source == null:
+		sample.free()
+		return
+	var pebble := source.mesh.duplicate() as ArrayMesh
+	sample.free()
+	var stone := StandardMaterial3D.new()
+	stone.vertex_color_use_as_albedo = true
+	stone.roughness = .95
+	pebble.surface_set_material(0, stone)
+	var batch := MultiMesh.new()
+	batch.transform_format = MultiMesh.TRANSFORM_3D
+	batch.use_colors = true
+	batch.mesh = pebble
+	batch.instance_count = points.size()
+	for index in points.size():
+		var size := rng.randf_range(.14, .35) if index % 5 != 0 else rng.randf_range(.72, 1.30)
+		var shape := Basis(Vector3.UP, rng.randf_range(0.0, TAU))
+		shape = shape.scaled_local(Vector3(size / 3.05, size * rng.randf_range(.28, .46), size / 2.5))
+		batch.set_instance_transform(index, Transform3D(shape, points[index]))
+		batch.set_instance_color(index, Color("#83715b").lerp(Color("#af9879"), rng.randf()))
+	var gravel := MultiMeshInstance3D.new()
+	gravel.multimesh = batch
+	parent.add_child(gravel)
+
+
+var mine_rock_mesh: ArrayMesh
+
+
+func add_mine_rock(parent: Node3D, at: Vector3, dimensions: Vector3, yaw: float) -> void:
+	if mine_rock_mesh == null:
+		var packed := load(MINE_ENTRANCE) as PackedScene
+		if packed == null:
+			return
+		var sample := packed.instantiate() as Node3D
+		grade_civic_model(sample)
+		var facility := sample.find_child("Mine_Facility", true, false) as MeshInstance3D
+		if facility != null:
+			mine_rock_mesh = ArrayMesh.new()
+			for index in facility.mesh.get_surface_count():
+				var material := facility.get_active_material(index)
+				if material == null or not (material.resource_name.begins_with("Mine_Cliff") or material.resource_name == "Mine_Mountain_Peak"):
+					continue
+				var arrays := facility.mesh.surface_get_arrays(index)
+				mine_rock_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+				mine_rock_mesh.surface_set_material(mine_rock_mesh.get_surface_count() - 1, material)
+		sample.free()
+	if mine_rock_mesh == null or mine_rock_mesh.get_surface_count() == 0:
+		return
+	var rock := MeshInstance3D.new()
+	rock.mesh = mine_rock_mesh
+	parent.add_child(rock)
+	rock.position = at
+	rock.rotation.y = yaw
+	rock.scale = dimensions
+
+
+func place_imported_world() -> bool:
+	var packed := load(NATURE + "world_terrain_river_bridges.glb") as PackedScene
+	if packed == null:
+		return false
+	var world := packed.instantiate() as Node3D
+	add_child(world)
+	var terrain := world.find_child("Terrain_Ground", true, false) as MeshInstance3D
+	if terrain != null and terrain.mesh != null:
+		imported_ground_finish = ShaderMaterial.new()
+		imported_ground_finish.shader = preload("res://game/materials/low_poly_terrain.gdshader")
+		imported_ground_finish.set_shader_parameter("ridge_edge", BasinEconomy.street_center(BasinEconomy.MAP_MIN).z + 2.5)
+		for surface in terrain.mesh.get_surface_count():
+			var original_ground := terrain.get_active_material(surface)
+			if original_ground != null and original_ground.resource_name.begins_with("Terrain_Meadow_Grass"):
+				terrain.set_surface_override_material(surface, imported_ground_finish)
+				extend_southern_ground(terrain)
+				break
+	var crossings := bridge_positions()
+	for index in crossings.size():
+		var bridge := world.find_child(["Bridge_West", "Bridge_East"][index], true, false) as Node3D
+		if bridge != null:
+			bridge.position = Vector3(crossings[index], BRIDGE_DECK_Y - .22 * .43, RIVER_Z)
+			bridge.scale = Vector3(1.78 / 6.0, .43, BRIDGE_DECK_HALF_LENGTH / 9.2)
+	var water := world.find_child("River_Water", true, false) as MeshInstance3D
+	if water != null:
+		water.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		var original := water.get_active_material(0) as StandardMaterial3D
+		if original != null:
+			imported_water_material = original.duplicate() as StandardMaterial3D
+			imported_water_material.texture_repeat = true
+			water.material_override = imported_water_material
+	set_process(imported_water_material != null)
+	return true
+
+
+func extend_southern_ground(terrain: MeshInstance3D) -> void:
+	var bounds := terrain.global_transform * terrain.get_aabb()
+	var extension := PlaneMesh.new()
+	extension.size = Vector2(bounds.size.x, CAMERA_MAX_SIZE * 4.0)
+	var ground := MeshInstance3D.new()
+	ground.name = "SouthernGroundExtension"
+	ground.mesh = extension
+	ground.material_override = imported_ground_finish
+	ground.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(ground)
+	ground.global_position = Vector3(bounds.get_center().x, bounds.end.y - .001, bounds.end.z + extension.size.y * .5 - .04)
+
+
+func _process(delta: float) -> void:
+	if imported_water_material != null:
+		var offset := imported_water_material.uv1_offset
+		offset.x = fposmod(offset.x + delta * .012, 1.0)
+		imported_water_material.uv1_offset = offset
+
+
+func place_streets(imported_world := false) -> void:
 	if reference_layout:
 		place_reference_streets()
 	else:
 		starter_road = Node3D.new()
 		add_child(starter_road)
+	var static_streets := Node3D.new()
+	static_streets.name = "BridgeStreets"
+	add_child(static_streets)
 	for x: float in bridge_positions():
-		var bridge := fit_tile(BRIDGE, Vector3(x,-.67,RIVER_Z), Vector2(2.7,8.45), false, true)
-		if bridge != null:
-			bridge.scale.y = .08
-		road_section(Vector3(x, BRIDGE_DECK_Y, RIVER_Z), BRIDGE_DECK_HALF_LENGTH * 2.0, false, null, false)
+		if not imported_world:
+			var bridge := fit_tile(BRIDGE, Vector3(x,-.67,RIVER_Z), Vector2(2.7,8.45), false, true)
+			if bridge != null:
+				bridge.scale.y = .08
+			road_section(Vector3(x, BRIDGE_DECK_Y, RIVER_Z), BRIDGE_DECK_HALF_LENGTH * 2.0, false, static_streets, false)
 		for end: float in [-1.0, 1.0]:
 			night_lighting.add_bridge_lamp(Vector3(x + 1.27 * end, BRIDGE_DECK_Y, RIVER_Z + 3.45 * end),
 				Vector3(-end, 0.0, 0.0))
 		if reference_layout:
-			road_section(Vector3(x,.012,12.1), 3.5, false)
-			road_section(Vector3(x,.012,23.0), 3.4, false)
+			road_section(Vector3(x,.012,12.1), 3.5, false, static_streets)
+			road_section(Vector3(x,.012,23.0), 3.4, false, static_streets)
+	var merged_streets := merge_static_mesh_parts(static_streets)
+	if merged_streets != null:
+		replace_road_parts(static_streets, merged_streets)
 
 
 func place_reference_streets() -> void:
@@ -455,9 +622,10 @@ func place_riverside_trees() -> void:
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 423
 	var scatter := {}
+	var tree_groups := {}
 	for bank: float in [-1.0, 1.0]:
-		var x := -88.0
-		while x < 95.0:
+		var x := -145.0
+		while x < 150.0:
 			x += rng.randf_range(1.0, 3.2)
 			if near_bridge(x, 2.45):
 				continue
@@ -474,8 +642,8 @@ func place_riverside_trees() -> void:
 				add_landscape_piece(scatter, MEADOW_KIT + variant, at, rng.randf_range(.34,.67), rng)
 			if rng.randf() < .26:
 				var at := Vector3(x, .04, RIVER_Z + bank * rng.randf_range(3.25,3.48))
-				var tree := building_asset(landscape, MEADOW_KIT + "CommonTree_1.gltf", at, rng.randf_range(1.45, 2.35))
-				track_meadow_detail(tree, at)
+				var width := rng.randf_range(1.45, 2.35)
+				queue_meadow_tree(tree_groups, MEADOW_KIT + "CommonTree_1.gltf", at, Vector3.ONE * width, 0.0)
 	for path: String in scatter:
 		batch_landscape(landscape, path, scatter[path])
 	# Leave clearings between copses; each tree is cleared with its building plot.
@@ -486,11 +654,13 @@ func place_riverside_trees() -> void:
 				var at := center + Vector3(rng.randf_range(-3, 3), 0, rng.randf_range(-3, 3))
 				if absf(at.z - RIVER_Z) < 5.5:
 					continue
-				var species := MEADOW_KIT + ("Pine_2.gltf" if tree_index < 2 else ("TwistedTree_1.gltf" if posmod(column + row, 7) == 0 else "CommonTree_3.gltf"))
-				var tree := building_asset(landscape, species, at, rng.randf_range(2.0, 3.6))
-				tree.scale.y *= 1.1 if tree_index < 2 else .94
-				tree.rotation.y = rng.randf_range(0, TAU)
-				track_meadow_detail(tree, at)
+				var width := rng.randf_range(2.0, 3.6)
+				var angle := rng.randf_range(0, TAU)
+				if tree_index < 2:
+					continue
+				var species := MEADOW_KIT + ("TwistedTree_1.gltf" if posmod(column + row, 7) == 0 else "CommonTree_3.gltf")
+				queue_meadow_tree(tree_groups, species, at, Vector3(width, width * .94, width), angle)
+	batch_meadow_trees(landscape, tree_groups)
 	var meadow := {}
 	for at: Vector3 in [Vector3(-11.8,0,-3.5), Vector3(-4.5,0,-8.2), Vector3(3.4,0,-9.2),
 			Vector3(12.6,0,-4.2), Vector3(8.1,0,5.7), Vector3(-15.6,0,7.8),
@@ -564,6 +734,56 @@ func batch_meadow_tufts(landscape: Node3D, groups: Dictionary) -> void:
 		source.queue_free()
 
 
+func queue_meadow_tree(groups: Dictionary, path: String, at: Vector3, tree_scale: Vector3, angle: float) -> void:
+	var chunks: Dictionary = groups.get_or_add(path, {})
+	var chunk := landscape_chunk(at)
+	var cell := Vector2i(roundi(at.x / 7.0 + 1.0), roundi(at.z / 7.0 + 1.5))
+	var basis := Basis(Vector3.UP, angle).scaled(tree_scale)
+	var list: Array = chunks.get_or_add(chunk, [])
+	list.append([str(visual_index.get(cell, "")), Transform3D(basis, at), Vector2(at.x, at.z), at.y])
+
+
+func batch_meadow_trees(landscape: Node3D, groups: Dictionary) -> void:
+	var inverse := landscape.global_transform.affine_inverse()
+	for path: String in groups:
+		var source := building_asset(landscape, path, Vector3.ZERO, 1.0)
+		if source == null:
+			continue
+		var chunks: Dictionary = groups[path]
+		for child in source.find_children("*", "MeshInstance3D", true, false):
+			var model := child as MeshInstance3D
+			var local := inverse * model.global_transform
+			var mesh := model.mesh
+			for entries: Array in chunks.values():
+				var batch := MultiMesh.new()
+				batch.transform_format = MultiMesh.TRANSFORM_3D
+				batch.mesh = mesh
+				batch.instance_count = entries.size()
+				var instance := MultiMeshInstance3D.new()
+				instance.name = "MeadowTreeChunk"
+				instance.multimesh = batch
+				landscape.add_child(instance)
+				var ids := PackedStringArray()
+				var transforms: Array[Transform3D] = []
+				var coords := PackedVector2Array()
+				var base_y := PackedFloat32Array()
+				for i in entries.size():
+					var entry: Array = entries[i]
+					ids.append(entry[0])
+					var xf: Transform3D = entry[1] * local
+					xf.origin.y += relief.elevation(entry[2])
+					transforms.append(xf)
+					coords.append(entry[2])
+					base_y.append(float(entry[3]) + (entry[1] * local).origin.y - float(entry[1].origin.y))
+					batch.set_instance_transform(i, xf)
+				meadow_batches.append({
+					"mesh": batch, "ids": ids, "transforms": transforms, "occupied": [],
+					"coords": coords, "base_y": base_y, "track_elevation": true,
+				})
+		source.hide()
+		source.queue_free()
+
+
 func update_meadow_tufts(data: BasinEconomy) -> void:
 	for entry: Dictionary in meadow_batches:
 		var blocked: Array[int] = []
@@ -571,16 +791,28 @@ func update_meadow_tufts(data: BasinEconomy) -> void:
 		for index in ids.size():
 			if ids[index] != "" and (data.plots[ids[index]].kind != "" or road_preview_cells.has(ids[index])):
 				blocked.append(index)
-		if blocked == entry.occupied:
+		var track_y := bool(entry.get("track_elevation", false))
+		if blocked == entry.occupied and not track_y:
 			continue
 		entry.occupied = blocked
 		var batch: MultiMesh = entry.mesh
 		var transforms: Array[Transform3D] = entry.transforms
 		var visible_count := 0
-		for index in transforms.size():
-			if index not in blocked:
-				batch.set_instance_transform(visible_count, transforms[index])
-				visible_count += 1
+		if track_y:
+			var coords: PackedVector2Array = entry.coords
+			var base_y: PackedFloat32Array = entry.base_y
+			for index in transforms.size():
+				if index not in blocked:
+					var xf := transforms[index]
+					xf.origin.y = base_y[index] + relief.elevation(coords[index])
+					transforms[index] = xf
+					batch.set_instance_transform(visible_count, xf)
+					visible_count += 1
+		else:
+			for index in transforms.size():
+				if index not in blocked:
+					batch.set_instance_transform(visible_count, transforms[index])
+					visible_count += 1
 		batch.visible_instance_count = visible_count
 
 
@@ -717,7 +949,7 @@ func batch_landscape(parent: Node3D, path: String, placements: Array) -> void:
 	source.queue_free()
 
 
-func road_section(at: Vector3, length: float, horizontal: bool, parent: Node3D = null, curbs := true) -> void:
+func road_section(at: Vector3, length: float, horizontal: bool, parent: Node3D = null, curbs := true, paint := true) -> void:
 	var along := Vector3.RIGHT if horizontal else Vector3.BACK
 	var across := Vector3.BACK if horizontal else Vector3.RIGHT
 	fit_tile(STREET, at, Vector2(length, 1.78) if horizontal else Vector2(1.78, length), false, false, parent)
@@ -725,6 +957,8 @@ func road_section(at: Vector3, length: float, horizontal: bool, parent: Node3D =
 		for side: float in [-1.0, 1.0]:
 			var curb := at + across * (.99 * side)
 			fit_tile(SIDEWALK, curb, Vector2(length, .26) if horizontal else Vector2(.26, length), horizontal, true, parent)
+	if not paint:
+		return
 	# Anchor paint to the road grid so neighboring pieces have consistent spacing.
 	const DASH_INTERVAL := 1.75
 	const DASH_OFFSET := DASH_INTERVAL * .5
@@ -777,11 +1011,11 @@ func place_river() -> void:
 		var local := inverse * part.global_transform
 		var local_offset := local.basis.inverse() * Vector3(6.0, 0.0, 0.0)
 		# Each stretch of bank is culled separately when the camera leaves it.
-		for first in range(-16, 17, 3):
+		for first in range(-26, 27, 9):
 			var batch := MultiMesh.new()
 			batch.transform_format = MultiMesh.TRANSFORM_3D
 			batch.mesh = mesh
-			batch.instance_count = mini(3, 17 - first)
+			batch.instance_count = mini(9, 27 - first)
 			for index in batch.instance_count:
 				batch.set_instance_transform(index, Transform3D(Basis.IDENTITY, local_offset * (first + index)))
 			var reach := MultiMeshInstance3D.new()
@@ -807,7 +1041,7 @@ func fit_tile(path: String, at: Vector3, dimensions: Vector2, horizontal := fals
 		var z := dimensions.y / bounds.size.z
 		var rotated := absf(tile.rotation.y) > .1
 		tile.scale = Vector3(z if rotated else x, .18 if street else .52, x if rotated else z)
-	if path in FLAT_STREET_ASSETS:
+	if path in FLAT_STREET_ASSETS or path == SOIL or "Bush_Common" in path:
 		for child in tile.find_children("*", "MeshInstance3D", true, false):
 			(child as MeshInstance3D).cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	if path == STREET:
@@ -886,8 +1120,14 @@ func ground_at(screen: Vector2) -> Vector3:
 
 func pan(offset: Vector2) -> void:
 	var midpoint := get_viewport().get_visible_rect().get_center()
-	camera.global_position += ground_at(midpoint) - ground_at(midpoint + offset)
-	clamp_camera()
+	var current := ground_at(midpoint)
+	var shift := current - ground_at(midpoint + offset)
+	var target := current + shift
+	var lower := BasinEconomy.street_center(BasinEconomy.MAP_MIN)
+	var upper := BasinEconomy.street_center(BasinEconomy.MAP_MAX)
+	target.x = clampf(target.x, lower.x, upper.x)
+	target.z = clampf(target.z, lower.z, upper.z)
+	camera.global_position += target - current
 
 
 func zoom(multiplier: float) -> void:
@@ -899,7 +1139,7 @@ func update_camera_clip() -> void:
 	# Bound the camera around the visible depth of the ground and leave room for roofs and the bridge.
 	var overview := smoothstep(25.0, CAMERA_MAX_SIZE, camera.size)
 	var near_lod := float([5.0, 3.0, 1.0][graphics_quality])
-	var far_lod := float([8.0, 5.0, 3.0][graphics_quality])
+	var far_lod := float([10.0, 7.0, 4.0][graphics_quality])
 	get_viewport().mesh_lod_threshold = lerpf(near_lod, far_lod, overview)
 	var pitch := camera.global_basis.z.y
 	var middle := camera.global_position.y / pitch
@@ -1027,11 +1267,26 @@ func asset(parent: Node3D, path: String, at: Vector3, size: float) -> bool:
 
 
 func building_asset(parent: Node3D, path: String, at: Vector3, width: float) -> Node3D:
+	if path.get_file().contains("Tree") or path.get_file().begins_with("Pine"):
+		return null
 	var packed: PackedScene = asset_scenes.get(path)
 	if packed == null:
 		var city_model := "res://game/models/city_lod/" + path.get_file()
-		var optimized := path.begins_with(MEADOW_KIT) or path in [
+		var meadow_tree := path.begins_with(MEADOW_KIT) and (
+			path.get_file().contains("Tree") or path.get_file().begins_with("Pine"))
+		# Godot's imported mesh LODs retain the original canopy for close views.
+		var optimized := (path.begins_with(MEADOW_KIT) and not meadow_tree) or path.begins_with(CITY) or path.begins_with("res://game/models/downtown/") or path in [
+			PROPS + "school.glb",
+			PROPS + "fuel-tank.glb", PROPS + "generator.glb",
+			PROPS + "hospital.glb", PROPS + "excavator.glb",
 			SIDEWALK, SOIL, POWER_CABLE, BRIDGE]
+		if optimized:
+			var safe_extension := ".gltf" if path.begins_with("res://game/models/downtown/") else ".glb"
+			var safe_model := city_model.get_basename() + "_safe" + safe_extension
+			if ResourceLoader.exists(safe_model):
+				city_model = safe_model
+			elif path.get_file() in ["Building_Large_2.gltf", "Building_Medium_2_001.gltf"]:
+				city_model = path
 		if path == MEADOW_KIT + "Rock_Medium_2.gltf":
 			city_model = "res://game/models/city_lod/Rock_Medium_2.glb"
 		packed = load(city_model if optimized and ResourceLoader.exists(city_model) else path) as PackedScene
@@ -1042,6 +1297,8 @@ func building_asset(parent: Node3D, path: String, at: Vector3, width: float) -> 
 	parent.add_child(anchor)
 	var model := packed.instantiate() as Node3D
 	anchor.add_child(model)
+	if path.begins_with(CIVIC):
+		grade_civic_model(model, path.ends_with("building_11_supermarket.glb"))
 	if not asset_bounds.has(path):
 		asset_bounds[path] = model_bounds(anchor)
 	var bounds: AABB = asset_bounds[path]
@@ -1053,6 +1310,11 @@ func building_asset(parent: Node3D, path: String, at: Vector3, width: float) -> 
 	model.position -= Vector3(centerpoint.x, bounds.position.y, centerpoint.z)
 	anchor.position = at
 	anchor.scale = Vector3.ONE * (width / footprint)
+	if path.get_base_dir() == "res://game/models/animals":
+		AnimalPens.match_coat_materials(anchor, path.get_file().get_basename())
+	if "Bush_Common" in path:
+		for child in anchor.find_children("*", "MeshInstance3D", true, false):
+			(child as MeshInstance3D).cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	return anchor
 
 
@@ -1261,6 +1523,13 @@ func building_position(data: BasinEconomy, id: String, kind := "", quarter_turns
 	if kind == "hub":
 		var access := hub_road(data, id)
 		return at + access.normalized() * (2.85 if access.length_squared() > 16.0 else 0.0)
+	if kind in ["school", "hospital", "market", "workshop", "water_tank", "solar", "battery",
+			"silo_iron", "silo_copper", "silo_gold", "silo_coal"] and kind == plot.kind:
+		var hub: String = BasinEconomy.SITE_INDEX[Vector2i(1, 1)]
+		if data.plots[hub].get("compact_neighborhoods", false):
+			var street := residential_road(data, id)
+			var setback := 1.45 if kind in ["hospital", "school", "workshop"] else 2.0
+			return at + street.normalized() * setback if street.length_squared() > 16.0 else at
 	if kind not in ["house", "apartments"]:
 		return at
 	var road := residential_road(data, id)
@@ -1319,7 +1588,7 @@ func residential_model(kind: String, _level: int, at: Vector3, variant := -1) ->
 	var seed := residential_seed(kind, at) if variant < 0 else variant
 	if kind == "apartments":
 		return APARTMENT_MODELS[posmod(seed, APARTMENT_MODELS.size())]
-	return CITY + HOUSE_MODELS[posmod(seed, HOUSE_MODELS.size())]
+	return HOUSE_MODELS[posmod(seed, HOUSE_MODELS.size())]
 
 
 func building_model_key(kind: String, level: int, at: Vector3, variant := -1) -> String:
@@ -1338,6 +1607,8 @@ func placement_model_bounds(kind: String, level: int, at: Vector3, variant := -1
 		free_building_sample(sample)
 		if kind == "battery":
 			bounds = bounds.merge(AABB(Vector3(-2.06, 0, -1.10), Vector3(4.12, .12, 2.2)))
+		elif kind == "grain_silo":
+			bounds = bounds.merge(AABB(Vector3(-1.10, 0, 1.56), Vector3(2.70, .15, 1.02)))
 		building_bounds[key] = bounds
 	return building_bounds[key]
 
@@ -1586,9 +1857,13 @@ func building_facing(data: BasinEconomy, id: String) -> float:
 	var facing := int(plot.get("facing", 0)) * PI * .5
 	if plot.kind in PETROLEUM_SITES:
 		return petroleum_facing(data, id, building_position(data, id), int(plot.get("facing", 0)))
+	if plot.kind in ["market", "fire_station"]:
+		return petroleum_facing(data, id, building_position(data, id), int(plot.get("facing", 0)))
 	if plot.kind in ["house", "apartments"] and not BasinEconomy.placement_offset_for(plot).is_finite():
 		facing += residential_facing(residential_road(data, id))
 	elif plot.kind == "grain_silo":
+		facing += residential_facing(residential_road(data, id))
+	elif plot.get("valley_frontage", false) and plot.kind in ["school", "hospital"] and not BasinEconomy.placement_offset_for(plot).is_finite():
 		facing += residential_facing(residential_road(data, id))
 	elif plot.kind == "hub":
 		facing = residential_facing(hub_road(data, id))
@@ -1665,6 +1940,7 @@ func building_visual_state(data: BasinEconomy, id: String, plot: Dictionary) -> 
 		"facing": plot.get("facing", 0), "offset": BasinEconomy.placement_offset_for(plot),
 		"variant": int(plot.get("model_variant", -1)), "ready": data.operating(id),
 		"ore_fill": ore_yard_fill(plot) if BasinEconomy.Industry.SILOS.has(plot.kind) else 0,
+		"herd_size": BasinEconomy.herd_ages(plot).size() if plot.kind in BasinEconomy.ANIMAL_PENS else 0,
 	}
 
 
@@ -1813,6 +2089,13 @@ func redraw(data: BasinEconomy, selected: String) -> void:
 			service_changed = service_changed or power_service_states[id] != power_service_state(data, id)
 		var powered: bool = state.powered
 		var signature := [p.kind, stage, powered, growth, road_mask, level, facing, street, at, depth, variant, state.ore_fill]
+		var shared_fences: Array = []
+		if p.kind in BasinEconomy.ANIMAL_PENS:
+			signature.append(hash(p.pen_pieces) if p.has("pen_pieces") else -1)
+			signature.append(state.herd_size)
+			if p.get("valley_ranch", false):
+				shared_fences = overlapping_ranch_fences(data, id, at, facing)
+				signature.append(shared_fences)
 		if props.has(id) and props[id][0] == signature:
 			continue
 		if p.kind in PETROLEUM_SITES and stage == 5:
@@ -1831,6 +2114,8 @@ func redraw(data: BasinEconomy, selected: String) -> void:
 		var site := Node3D.new()
 		models.add_child(site)
 		site.position = at
+		if not shared_fences.is_empty():
+			site.set_meta("shared_fences", shared_fences)
 		site.set_meta("frontage", street if manual else street - (at - center(id)))
 		props[id] = [signature, site]
 		if p.kind == "road":
@@ -1854,6 +2139,9 @@ func redraw(data: BasinEconomy, selected: String) -> void:
 				else:
 					site.scale.x = compression
 			structure(site, p, true, powered)
+			if p.get("valley_ranch", false) and p.kind in BasinEconomy.ANIMAL_PENS:
+				site.set_meta("pick_bounds", AABB(Vector3(-3.5, 0, -3.5),
+					Vector3(7, .12, 3.5 + BasinEconomy.VALLEY_RANCH_FRONT)))
 			if p.kind in BasinEconomy.CROP_KINDS:
 				var visible_beds := BasinEconomy.FARM_BED_COUNT
 				if data.standing_grain.has(id):
@@ -1881,6 +2169,7 @@ func redraw(data: BasinEconomy, selected: String) -> void:
 	if service_changed or drawn_network_city != data or drawn_network_revision != network_revision(data):
 		redraw_links(data)
 	sync_road_chunks(roads)
+	sync_building_batches()
 	night_lighting.sync_streets(roads, data.legacy_starter_road and not reference_layout)
 	sync_city_motion(data, roads, occupied_lots)
 	sync_utility_alerts(data)
@@ -1897,12 +2186,12 @@ func site_frontage(data: BasinEconomy, id: String, at: Vector3, facing: float, m
 	var kind: String = data.plots[id].kind
 	if kind == "hub":
 		return hub_road(data, id)
-	if kind in PETROLEUM_SITES:
+	if kind in PETROLEUM_SITES or kind in ["market", "fire_station"]:
 		var turns := int(data.plots[id].get("facing", 0))
 		var toward := petroleum_road(data, id, at, turns)
 		# Redraw consumes frontage in the original parcel coordinates for non-manual lots.
 		return toward if manual else toward + at - center(id)
-	if kind not in ["house", "apartments", "grain_silo"]:
+	if kind not in ["house", "apartments", "grain_silo"] and not (kind in ["school", "hospital"] and data.plots[id].get("valley_frontage", false)):
 		return Vector3.ZERO
 	if not manual:
 		return residential_road(data, id)
@@ -1996,8 +2285,10 @@ func place_utility_alerts(force := false) -> void:
 	for item: Dictionary in utility_alerts.values():
 		var badges: HBoxContainer = item.badges
 		var point := camera.unproject_position(item.anchor)
-		badges.visible = area.has_point(point)
-		if badges.visible:
+		var on_screen := area.has_point(point)
+		if badges.visible != on_screen:
+			badges.visible = on_screen
+		if on_screen:
 			badges.position = point - Vector2(badges.size.x * .5, badges.size.y)
 
 
@@ -2101,6 +2392,206 @@ func draw_road_tile(site: Node3D, mask: int, cell: Vector2i, legacy: bool) -> vo
 	replace_road_parts(site, mesh)
 
 
+func get_vertex_color_material() -> StandardMaterial3D:
+	if vertex_color_material == null:
+		vertex_color_material = StandardMaterial3D.new()
+		vertex_color_material.vertex_color_use_as_albedo = true
+		vertex_color_material.roughness = .88
+	return vertex_color_material
+
+
+func bake_solid_surfaces(source: ArrayMesh, part: MeshInstance3D = null, keep_windows := false) -> ArrayMesh:
+	if source == null or source.get_surface_count() <= 1:
+		return source
+	var solid_st := SurfaceTool.new()
+	solid_st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var has_solid := false
+	var kept := []
+	for s in source.get_surface_count():
+		if source.surface_get_primitive_type(s) != Mesh.PRIMITIVE_TRIANGLES:
+			return source
+		var mat: Material = (part.material_override if part.material_override != null else part.get_active_material(s)) if part != null else source.surface_get_material(s)
+		var std := mat as StandardMaterial3D
+		var lname := std.resource_name.to_lower() if std != null else ""
+		var is_window := keep_windows and ("window" in lname or lname in ["darkgrey", "mi_fakeinterior_1", "mi_fakeinterior_3"])
+		if std != null and std.albedo_texture == null and not std.emission_enabled and std.transparency == BaseMaterial3D.TRANSPARENCY_DISABLED and std.metallic < .35 and not is_window:
+			has_solid = true
+			var arrays := source.surface_get_arrays(s)
+			var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+			var normals: Variant = arrays[Mesh.ARRAY_NORMAL]
+			var indices: Variant = arrays[Mesh.ARRAY_INDEX]
+			var col := std.albedo_color
+			if indices != null and (indices as PackedInt32Array).size() > 0:
+				var idx: PackedInt32Array = indices
+				for vi in idx:
+					if normals != null:
+						solid_st.set_normal((normals as PackedVector3Array)[vi])
+					solid_st.set_color(col)
+					solid_st.add_vertex(verts[vi])
+			else:
+				for vi in verts.size():
+					if normals != null:
+						solid_st.set_normal((normals as PackedVector3Array)[vi])
+					solid_st.set_color(col)
+					solid_st.add_vertex(verts[vi])
+		else:
+			kept.append([s, mat])
+	if not has_solid:
+		return source
+	var out := ArrayMesh.new()
+	solid_st.set_material(get_vertex_color_material())
+	solid_st.commit(out)
+	for item: Array in kept:
+		var st := SurfaceTool.new()
+		st.begin(Mesh.PRIMITIVE_TRIANGLES)
+		st.append_from(source, item[0], Transform3D.IDENTITY)
+		if item[1] != null:
+			st.set_material(item[1])
+		st.commit(out)
+	return out
+
+
+func optimize_pumpjack(jack: Node3D) -> void:
+	var anim_roots: Array[Node] = []
+	for name_key: String in ["crank", "beam", "pitman", "bridle"]:
+		var n := jack.find_child(name_key, true, false)
+		if n != null:
+			anim_roots.append(n)
+	for pivot: Node in anim_roots:
+		var p3 := pivot as Node3D
+		if p3 != null:
+			merge_owner_meshes(p3, anim_roots)
+	merge_owner_meshes(jack, anim_roots)
+
+
+func merge_owner_meshes(root: Node3D, skip_roots: Array[Node]) -> void:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var has_tris := false
+	var inv := root.global_transform.affine_inverse()
+	var to_free: Array[MeshInstance3D] = []
+	var stack: Array[Node] = []
+	for c in root.get_children():
+		stack.append(c)
+	while not stack.is_empty():
+		var cur: Node = stack.pop_back()
+		if cur in skip_roots and cur != root:
+			continue
+		if cur is MeshInstance3D:
+			var part := cur as MeshInstance3D
+			var src := part.mesh as ArrayMesh
+			if src != null:
+				var xf := inv * part.global_transform
+				var nxf := xf.basis.inverse().transposed()
+				for s in src.get_surface_count():
+					if src.surface_get_primitive_type(s) != Mesh.PRIMITIVE_TRIANGLES:
+						continue
+					var mat := part.get_active_material(s) as StandardMaterial3D
+					var col := mat.albedo_color if mat != null else Color.WHITE
+					var arrays := src.surface_get_arrays(s)
+					var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+					var norms: Variant = arrays[Mesh.ARRAY_NORMAL]
+					var indices: Variant = arrays[Mesh.ARRAY_INDEX]
+					has_tris = true
+					if indices != null and (indices as PackedInt32Array).size() > 0:
+						for vi in (indices as PackedInt32Array):
+							if norms != null:
+								st.set_normal((nxf * (norms as PackedVector3Array)[vi]).normalized())
+							st.set_color(col)
+							st.add_vertex(xf * verts[vi])
+					else:
+						for vi in verts.size():
+							if norms != null:
+								st.set_normal((nxf * (norms as PackedVector3Array)[vi]).normalized())
+							st.set_color(col)
+							st.add_vertex(xf * verts[vi])
+				to_free.append(part)
+		for c in cur.get_children():
+			stack.append(c)
+	if not has_tris:
+		return
+	for part in to_free:
+		part.hide()
+		part.queue_free()
+	var merged := MeshInstance3D.new()
+	st.set_material(get_vertex_color_material())
+	merged.mesh = st.commit()
+	root.add_child(merged)
+
+
+func sync_building_batches() -> void:
+	for part: MeshInstance3D in batched_building_sources:
+		if is_instance_valid(part):
+			part.show()
+	batched_building_sources.clear()
+	for inst: MultiMeshInstance3D in building_batches:
+		if is_instance_valid(inst):
+			inst.hide()
+			inst.queue_free()
+	building_batches.clear()
+	var groups: Dictionary = {}
+	for id: String in props:
+		if construction_sites.has(id):
+			continue
+		var entry: Array = props[id]
+		var kind: String = entry[0][0]
+		if kind not in ["house", "apartments", "solar", "wind_turbine"]:
+			continue
+		var site: Node3D = entry[1]
+		if not is_instance_valid(site) or not site.visible:
+			continue
+		var rotor := site.find_child("rotor", true, false) if kind == "wind_turbine" else null
+		for child in site.find_children("*", "MeshInstance3D", true, false):
+			var part := child as MeshInstance3D
+			if not part.visible or part.mesh == null:
+				continue
+			if rotor != null and (part == rotor or rotor.is_ancestor_of(part)):
+				continue
+			var mats: Array = []
+			var has_override := part.material_override != null
+			for s in part.mesh.get_surface_count():
+				var m := part.material_override if part.material_override != null else part.get_active_material(s)
+				mats.append(m.get_instance_id() if m != null else 0)
+				if part.get_surface_override_material(s) != null:
+					has_override = true
+			var mesh_key: Array = [part.mesh.get_instance_id(), mats]
+			var batched_mesh: Mesh = building_mesh_variants.get(mesh_key)
+			if batched_mesh == null:
+				if kind in ["house", "wind_turbine"] and part.mesh is ArrayMesh:
+					batched_mesh = bake_solid_surfaces(part.mesh as ArrayMesh, part, kind == "house")
+				elif has_override:
+					batched_mesh = part.mesh.duplicate() as Mesh
+					for s in batched_mesh.get_surface_count():
+						var m := part.material_override if part.material_override != null else part.get_active_material(s)
+						if m != null:
+							batched_mesh.surface_set_material(s, m)
+				else:
+					batched_mesh = part.mesh
+				building_mesh_variants[mesh_key] = batched_mesh
+			var xf := part.global_transform
+			var chunk := landscape_chunk(xf.origin)
+			var group_key := [batched_mesh.get_instance_id(), chunk, part.cast_shadow]
+			if not groups.has(group_key):
+				groups[group_key] = {"mesh": batched_mesh, "shadow": part.cast_shadow, "xforms": []}
+			groups[group_key].xforms.append(xf)
+			batched_building_sources.append(part)
+			part.hide()
+	for g: Dictionary in groups.values():
+		var xforms: Array = g.xforms
+		var batch := MultiMesh.new()
+		batch.transform_format = MultiMesh.TRANSFORM_3D
+		batch.mesh = g.mesh
+		batch.instance_count = xforms.size()
+		for i in xforms.size():
+			batch.set_instance_transform(i, xforms[i])
+		var inst := MultiMeshInstance3D.new()
+		inst.name = "BuildingBatch"
+		inst.multimesh = batch
+		inst.cast_shadow = g.shadow
+		models.add_child(inst)
+		building_batches.append(inst)
+
+
 func sync_road_chunks(roads: Dictionary) -> void:
 	var groups := {}
 	for cell: Vector2i in roads:
@@ -2166,6 +2657,20 @@ func merge_static_mesh_parts(site: Node3D) -> ArrayMesh:
 	return combined
 
 
+func merge_static_subtree(root: Node3D, cast_shadows := true) -> void:
+	var combined := merge_static_mesh_parts(root)
+	if combined == null:
+		return
+	for child in root.get_children():
+		root.remove_child(child)
+		child.queue_free()
+	var merged := MeshInstance3D.new()
+	merged.mesh = combined
+	if not cast_shadows:
+		merged.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root.add_child(merged)
+
+
 func replace_road_parts(site: Node3D, mesh: ArrayMesh) -> void:
 	for child in site.get_children():
 		site.remove_child(child)
@@ -2176,7 +2681,48 @@ func replace_road_parts(site: Node3D, mesh: ArrayMesh) -> void:
 	site.add_child(road)
 
 
+const ROAD_KIT := "res://game/models/roads/"
+const ROAD_TILE_MODELS := {
+	12: ["road_01_straight.glb", 0], 3: ["road_01_straight.glb", 1],
+	10: ["road_02_corner.glb", 0], 6: ["road_02_corner.glb", 1],
+	5: ["road_02_corner.glb", 2], 9: ["road_02_corner.glb", 3],
+	11: ["road_03_t_junction.glb", 0], 14: ["road_03_t_junction.glb", 1],
+	7: ["road_03_t_junction.glb", 2], 13: ["road_03_t_junction.glb", 3],
+	15: ["road_04_crossroad.glb", 0],
+}
+
+
+func place_kit_road(site: Node3D, mask: int, cell: Vector2i, legacy: bool) -> bool:
+	if not ROAD_TILE_MODELS.has(mask):
+		return false
+	if reference_layout and cell.x in BasinEconomy.BRIDGE_COLUMNS and absi(cell.y - BasinEconomy.BRIDGE_ROW) == 1:
+		return false
+	for arm in ROAD_DIRECTIONS.size():
+		if mask & (1 << arm) and not is_equal_approx(road_arm_length(cell, arm, legacy), ROAD_HALF_TILE):
+			return false
+	var tile: Array = ROAD_TILE_MODELS[mask]
+	var road := building_asset(site, ROAD_KIT + str(tile[0]), Vector3(0, ROAD_BASE_Y - .130, 0), ROAD_HALF_TILE * 2.0)
+	if road == null:
+		return false
+	road.rotation.y = int(tile[1]) * PI * .5
+	for child in road.find_children("*", "MeshInstance3D", true, false):
+		var part := child as MeshInstance3D
+		var source := part.mesh as ArrayMesh
+		if source == null:
+			continue
+		var markings := ArrayMesh.new()
+		for surface in source.get_surface_count():
+			var material := part.get_active_material(surface)
+			if material == null or not (material.resource_name.begins_with("Road_Marking") or material.resource_name.begins_with("Road_Line")):
+				continue
+			markings.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, source.surface_get_arrays(surface))
+			markings.surface_set_material(markings.get_surface_count() - 1, material)
+		part.mesh = markings
+	return true
+
+
 func player_road(site: Node3D, mask: int, cell: Vector2i, legacy: bool) -> void:
+	var kit_paint := place_kit_road(site, mask, cell, legacy)
 	var level := Vector3.UP * (ROAD_BASE_Y - .04)
 	if reference_layout and cell.x in BasinEconomy.BRIDGE_COLUMNS and absi(cell.y - BasinEconomy.BRIDGE_ROW) == 1:
 		# The original river layout has bridge decks half a cell east of the grid.
@@ -2187,7 +2733,7 @@ func player_road(site: Node3D, mask: int, cell: Vector2i, legacy: bool) -> void:
 		var negative := road_arm_length(cell, 0 if horizontal else 2, legacy)
 		var positive := road_arm_length(cell, 1 if horizontal else 3, legacy)
 		var direction := Vector3.RIGHT if horizontal else Vector3.BACK
-		road_section(level + direction * (positive - negative) * .5, negative + positive, horizontal, site)
+		road_section(level + direction * (positive - negative) * .5, negative + positive, horizontal, site, true, not kit_paint)
 		return
 	var core_width := ROAD_HALF_WIDTH * 2.0
 	fit_tile(STREET, level, Vector2(core_width, core_width), false, false, site)
@@ -2196,7 +2742,7 @@ func player_road(site: Node3D, mask: int, cell: Vector2i, legacy: bool) -> void:
 		if mask & (1 << index):
 			var outer := road_arm_length(cell, index, legacy)
 			road_section(level + direction * ((outer + ROAD_HALF_WIDTH) * .5),
-				outer - ROAD_HALF_WIDTH, index < 2, site)
+				outer - ROAD_HALF_WIDTH, index < 2, site, true, not kit_paint)
 		else:
 			# Curbs wrap exposed sides, leaving every connected branch clear.
 			var across := core_width + CURB_WIDTH * .75
@@ -2333,7 +2879,7 @@ func stage_index(p: Dictionary) -> int:
 
 func construction(site: Node3D, data: BasinEconomy, id: String, p: Dictionary, stage: int, facing: float) -> Dictionary:
 	var kind: String = p.kind
-	var decorations_only := kind in ["park", "field", "cornfield"]
+	var decorations_only := kind == "park" or kind in BasinEconomy.CROP_KINDS
 	var wide := kind in ["school", "hospital", "market", "refinery", "workshop", "diesel_generator"]
 	var foundation_size := Vector2(5.45, 4.85) if wide else Vector2(4.45, 3.85)
 	if kind in ["house", "apartments"]:
@@ -2735,9 +3281,48 @@ func animate_construction(data: BasinEconomy, fraction: float) -> void:
 			activity.street_revision = data.street_revision
 			activity.access = data.has_road_access(id)
 		update_construction(activity, data.plots[id], fraction, not activity.access)
+	for pen: Node3D in animated_animal_pens:
+		AnimalPens.animate_job(pen, animated_animal_pens[pen], data.tick, fraction)
+		AnimalPens.animate_roaming_animals(pen, animated_animal_pens[pen], data.tick + fraction, town_life.animate_quadruped_steps)
+		AnimalPens.update_herd(pen, animated_animal_pens[pen])
+
+
+func overlapping_ranch_fences(data: BasinEconomy, id: String, at: Vector3, facing: float) -> Array:
+	var earlier := {}
+	for cell: Vector2i in BasinEconomy.road_neighbors(visual_cell(id)):
+		var neighbor: String = visual_index.get(cell, "")
+		if neighbor == "" or int(neighbor) >= int(id):
+			continue
+		var plot: Dictionary = data.plots[neighbor]
+		if not plot.get("valley_ranch", false) or not plot.kind in BasinEconomy.ANIMAL_PENS or not data.active(neighbor):
+			continue
+		var origin := building_position(data, neighbor)
+		var yaw := building_facing(data, neighbor)
+		for piece: Array in plot.get("pen_pieces", []):
+			if piece[0] == "fence":
+				earlier[ranch_fence_key(piece, origin, yaw)] = true
+	var repeated: Array = []
+	for piece: Array in data.plots[id].get("pen_pieces", []):
+		if piece[0] == "fence" and earlier.has(ranch_fence_key(piece, at, facing)):
+			repeated.append(piece)
+	return repeated
+
+
+func ranch_fence_key(piece: Array, at: Vector3, yaw: float) -> Array:
+	var a := at + Vector3(piece[1], 0, piece[2]).rotated(Vector3.UP, yaw)
+	var b := at + Vector3(piece[3], 0, piece[4]).rotated(Vector3.UP, yaw)
+	var start := Vector2(a.x, a.z).snapped(Vector2(.01, .01))
+	var end := Vector2(b.x, b.z).snapped(Vector2(.01, .01))
+	return [start, end] if start < end else [end, start]
 
 
 func structure(site: Node3D, p: Dictionary, details := true, powered := false) -> void:
+	if p.kind in BasinEconomy.ANIMAL_PENS:
+		AnimalPens.build(site, p, details, building_asset, model_bounds)
+		if details and site.has_meta("animal_keeper"):
+			animated_animal_pens[site] = p
+			site.tree_exiting.connect(func(): animated_animal_pens.erase(site))
+		return
 	var lightable: Node3D
 	var position_in_world := site.global_position if site.is_inside_tree() else site.position
 	match p.kind:
@@ -2754,17 +3339,23 @@ func structure(site: Node3D, p: Dictionary, details := true, powered := false) -
 				if details and p.get("powered", false):
 					WorkFx.pause_outside_view(jack, model_bounds(jack).grow(.25))
 		"mine_site":
-			var entrance := building_asset(site, MINE_ENTRANCE, Vector3(0, .028, 0), 5.55)
+			if details and imported_ground_finish != null and site.is_inside_tree():
+				var yard := site.to_global(Vector3(0, 0, 1.65))
+				imported_ground_finish.set_shader_parameter("mine_center", Vector2(yard.x, yard.z))
+				var stones: Array[Vector3] = []
+				var scatter := RandomNumberGenerator.new()
+				scatter.seed = 618
+				for cluster: Vector2 in [Vector2(-3.55, -.45), Vector2(3.35, -.85), Vector2(-4.12, -1.55)]:
+					for index in scatter.randi_range(2, 5):
+						stones.append(Vector3(cluster.x + scatter.randf_range(-.55, .55), .055, cluster.y + scatter.randf_range(-.45, .45)))
+				place_gravel_stones(site, stones, 614)
+			var entrance := building_asset(site, MINE_ENTRANCE, Vector3(0, .025, -2.65), 10.2)
 			if entrance != null:
-				var rock := entrance.find_child("mine-entrance_body", true, false) as MeshInstance3D
-				if rock != null:
-					var original := rock.get_active_material(0) as StandardMaterial3D
-					if original != null:
-						var stone := original.duplicate() as StandardMaterial3D
-						stone.albedo_color *= Color("#8099ae")
-						rock.set_surface_override_material(0, stone)
+				entrance.scale.x *= .69
 			if details:
 				store_pick_bounds(site, entrance)
+				add_mine_rock(site, Vector3(-3.1, -.22, -6.6), Vector3(.31, .37, .34), -.35)
+				add_mine_rock(site, Vector3(3.4, -.22, -7.0), Vector3(.34, .43, .37), .55)
 			if details and powered:
 				night_lighting.add_pool(site, Vector3(.83, 2.08, 1.86), Color("#ffc28b"), 2.25, .71, 0.0)
 		"oilfield_site":
@@ -2788,19 +3379,27 @@ func structure(site: Node3D, p: Dictionary, details := true, powered := false) -
 		"tank":
 			build_city_crude_tank(site, details)
 		"solar":
-			var solar := building_asset(site, PROPS + "solar-panel-array.glb", Vector3(0,.12,0), 4.5)
-			tune_materials(solar, Color("#768a90"))
+			building_asset(site, PROPS + "solar-panel-array.glb", Vector3(0,.12,0), 4.5)
 		"diesel_generator":
 			lightable = building_asset(site, PROPS + "power-station.glb", Vector3(0, .035, 0), 5.8)
 			tune_materials(lightable, Color("#e4dfd8"))
 		"wind_turbine":
 			var turbine := building_asset(site, PROPS + "wind-turbine.glb", Vector3(0,.08,0), 4.75)
 			if details and turbine != null:
-				stabilize_turbine_shadow(turbine)
 				var blades := turbine.find_child("rotor", true, false) as Node3D
-				if blades != null and not p.get("paused", false):
-					blades.create_tween().set_loops().tween_property(blades, "rotation:z", TAU, 8.0).from(0.0)
-					WorkFx.pause_outside_view(turbine, model_bounds(turbine).grow(.25))
+				if blades != null:
+					merge_static_subtree(blades)
+				var blade_parent := blades.get_parent() if blades != null else null
+				var blade_xf := turbine.global_transform.affine_inverse() * blades.global_transform if blades != null else Transform3D.IDENTITY
+				if blade_parent != null:
+					blade_parent.remove_child(blades)
+				merge_static_subtree(turbine, true)
+				if blade_parent != null and blades != null:
+					turbine.add_child(blades)
+					blades.transform = blade_xf
+					if not p.get("paused", false):
+						var start := blades.rotation.z
+						blades.create_tween().set_loops().tween_property(blades, "rotation:z", start + TAU, 8.0).from(start)
 		"battery":
 			var storage := building_asset(site, PROPS + "battery-storage.glb", Vector3(0, .12, 0), 3.8)
 			tune_materials(storage, Color("#c9c6b9"))
@@ -2813,7 +3412,7 @@ func structure(site: Node3D, p: Dictionary, details := true, powered := false) -
 			if house != null:
 				# Normalize residential variants uniformly, with room for frontage on wide models.
 				var dimensions := model_bounds(house).size
-				var target_height := 2.75 + level * .16
+				var target_height := 3.10 + level * .16
 				var footprint_limit := 3.75 + level * .12
 				if dimensions.y > .001:
 					var height_scale := target_height / dimensions.y
@@ -2823,21 +3422,32 @@ func structure(site: Node3D, p: Dictionary, details := true, powered := false) -
 			if details:
 				store_pick_bounds(site, house)
 				residential_garden(site)
-		"field", "cornfield":
+		"field", "cornfield", "potato", "tomato", "carrot", "cabbage", "sunflower", "cucumber", "apple", "orange":
 			var growth := int(p.get("growth", 0))
 			var corn: bool = p.kind == "cornfield"
 			var field_base := fit_tile(SOIL, Vector3(0, .075, 0), FARM_FIELD_SIZE, false, false, site)
 			if field_base != null:
 				field_base.scale.y *= .08
-				set_ground_material(field_base, parcel_material("soil", "farm_walkways", Color("#c8a785")))
+				if farm_walkway_finish == null:
+					farm_walkway_finish = ShaderMaterial.new()
+					farm_walkway_finish.shader = preload("res://game/materials/low_poly_terrain.gdshader")
+					farm_walkway_finish.set_shader_parameter("grass", Color("#87804e"))
+				set_ground_material(field_base, farm_walkway_finish)
 			add_farm_beds(site)
-			if growth >= 60 and add_crop_bed_images(site, corn):
+			if (growth > 0 or p.has("seed_bed_seconds")) and add_crop_block_models(site, p.kind, growth):
+				return
+			var legacy_art: bool = p.kind in ["field", "cornfield"]
+			if not legacy_art:
+				if growth > 0 or p.has("seed_bed_seconds"):
+					add_crop_bed_images(site, p.kind, growth)
+				return
+			if growth >= 60 and add_crop_bed_images(site, p.kind, growth):
 				return
 			if growth > 0 or p.has("seed_bed_seconds"):
 				crop_rows(site, corn, maxi(1, growth))
 
 		"hub":
-			var depot := building_asset(site, CITY + "Building1_Small.glb", Vector3(0,.12,0), 3.55)
+			var depot := building_asset(site, CIVIC + "building_05_classic_townhall.glb", Vector3(0,.12,0), 3.55)
 			building_asset(site, PROPS + "generator.glb", Vector3(1.95,.12,-1.5), 1.0)
 			lightable = depot
 			if details:
@@ -2850,6 +3460,9 @@ func structure(site: Node3D, p: Dictionary, details := true, powered := false) -
 				store_pick_bounds(site, tower)
 				residential_garden(site)
 		"park":
+			if p.get("valley_plaza", false):
+				build_valley_garden(site, placement_cell(placement_ground(position_in_world)))
+				return
 			if p.has("garden_corner"):
 				var corner: Array = p.garden_corner
 				var inward := Vector3(1 - 2 * clampi(int(corner[0]), 0, 1), 0, 1 - 2 * clampi(int(corner[1]), 0, 1))
@@ -2873,7 +3486,7 @@ func structure(site: Node3D, p: Dictionary, details := true, powered := false) -
 			if promenade != null:
 				promenade.scale.y *= .3
 			var style := posmod(placement_cell(placement_ground(position_in_world)).x, 3)
-			var accent := ["TwistedTree_1.gltf","CommonTree_3.gltf","Pine_2.gltf"]
+			var accent := ["TwistedTree_1.gltf", "CommonTree_3.gltf", "CommonTree_1.gltf"]
 			building_asset(site, MEADOW_KIT + accent[style], Vector3(-1.36,.055,-.8), 2.38)
 			if details:
 				frontage_path(site, Vector3(0,0,.45), Vector3(1.82,0,.45), .58)
@@ -2882,13 +3495,27 @@ func structure(site: Node3D, p: Dictionary, details := true, powered := false) -
 					var at := Vector3(-1.04 + .32 * sin(n * 1.6),.04,.48 + n * .30)
 					building_asset(site, MEADOW_KIT + "Bush_Common.gltf", at, .53 + .08 * cos(n))
 		"school", "hospital":
-			var service_asset := "school.glb" if p.kind == "school" else "hospital.glb"
-			var facility := building_asset(site, PROPS + service_asset, Vector3(0,.12,0), 5.1)
-			var facade_tint := Color("#c3b5a4") if p.kind == "school" else Color("#c5c8c0")
-			tune_materials(facility, facade_tint)
+			var is_school: bool = p.kind == "school"
+			var service_asset := CIVIC + ("building_14_city_school.glb" if is_school else "building_06_city_hospital.glb")
+			var facility := building_asset(site, service_asset, Vector3(0, .045 if is_school else .12, 0), 5.65 if is_school else 5.1)
+			if details and facility != null and p.get("valley_frontage", false):
+				var front := (facility.transform * model_bounds(facility)).end.z
+				var street: Vector3 = site.get_meta("frontage", Vector3.ZERO)
+				var curb := (site.basis.inverse() * street).z - ROAD_HALF_WIDTH - CURB_WIDTH
+				if curb > front:
+					frontage_path(site, Vector3(0, 0, front - .07), Vector3(0, 0, curb), 2.35 if p.kind == "hospital" else 1.55)
+					for x in [-1.55, 1.55]:
+						building_asset(site, MEADOW_KIT + "Bush_Common.gltf", Vector3(x, .07, front + .29), .62)
 			lightable = facility
 		"market":
-			lightable = building_asset(site, DOWNTOWN, Vector3(0,.12,0), 4.55)
+			lightable = building_asset(site, CIVIC + "building_11_supermarket.glb", Vector3(0,.025,-.25), 6.0)
+			if details and lightable != null:
+				store_pick_bounds(site, lightable)
+				petroleum_frontage(site, "MarketAccess", 1.85, 1.15, true, 2.40)
+				petroleum_marker(site, "MarketAisle", Vector3(1.85, .145, 2.38))
+				petroleum_marker(site, "MarketBay", Vector3(.50, .145, 1.90))
+		"fire_station":
+			lightable = build_fire_station(site, details)
 		"workshop":
 			var workshop := building_asset(site, WORKSHOP_MODEL, Vector3(0, .055, 0), 4.45)
 			if workshop != null:
@@ -2905,11 +3532,13 @@ func structure(site: Node3D, p: Dictionary, details := true, powered := false) -
 		"water_tank":
 			irrigation_view.build_tank(site)
 		"grain_silo":
-			var barn := building_asset(site, FARM + "Barn.fbx", Vector3(-.88, .085, -.17), 2.66)
-			var silo := building_asset(site, FARM + "Silo.fbx", Vector3(1.14, .085, -.28), 1.76)
+			var barn := building_asset(site, FARM + "Barn.fbx", Vector3(-1.38, .085, -1.13), 3.90)
+			var silo := building_asset(site, FARM + "Silo.fbx", Vector3(1.60, .085, -.68), 2.08)
 			tune_materials(barn, Color("#dfc6ad"))
 			tune_materials(silo, Color("#ded9c6"))
 			if details and barn != null:
+				petroleum_marker(site, "GrainBay", Vector3(.25, .06, 2.05))
+				petroleum_slab(site, Vector3(.25, .033, 2.05), Vector2(2.55, .96), true)
 				var front := (barn.transform * model_bounds(barn)).end.z
 				var street: Vector3 = site.get_meta("frontage", Vector3.ZERO)
 				var local := site.basis.inverse() * street
@@ -2985,27 +3614,53 @@ func build_city_crude_tank(site: Node3D, details: bool) -> void:
 	place_linear(site, PIPE, Vector3(3.03, .185, -1.57), Vector3(2.63, .185, -1.57), .19)
 
 
+func build_fire_station(site: Node3D, details: bool) -> Node3D:
+	var station := building_asset(site, CIVIC + "fire_station_complete_godot.glb", Vector3(0, .025, -.18), 6.45)
+	if station == null:
+		return null
+	var display_truck := station.find_child("FireTruck_Root", true, false) as Node3D
+	if display_truck != null:
+		var truck_scene := load(CIVIC + "fire_truck_lowpoly_godot.glb") as PackedScene
+		if truck_scene != null:
+			var garage := display_truck.get_parent()
+			garage.remove_child(display_truck)
+			display_truck.queue_free()
+			display_truck = truck_scene.instantiate() as Node3D
+			garage.add_child(display_truck)
+			grade_civic_model(display_truck)
+		display_truck.rotation = Vector3.ZERO
+		display_truck.scale = Vector3.ONE * .84
+		var truck_floor := model_bounds(display_truck).position.y * .84
+		display_truck.position = Vector3(-1.95, .25 - truck_floor, .15)
+	# Preserve the parked truck as a separate node while batching the station.
+	if display_truck != null and station.is_inside_tree():
+		var truck_pose := station.global_transform.affine_inverse() * display_truck.global_transform
+		display_truck.get_parent().remove_child(display_truck)
+		merge_static_subtree(station)
+		station.add_child(display_truck)
+		display_truck.transform = truck_pose
+		merge_static_subtree(display_truck)
+	if display_truck != null:
+		var second_truck := display_truck.duplicate() as Node3D
+		second_truck.name = "FireTruck_RightBay"
+		display_truck.get_parent().add_child(second_truck)
+		second_truck.position.x += 3.90
+	if details:
+		store_pick_bounds(site, station)
+		var front := (station.transform * model_bounds(station)).end.z
+		petroleum_frontage(site, "FireAccess", -.95, 1.55, true, front)
+	return station
+
+
 func build_fuel_station(site: Node3D, details: bool, powered: bool) -> void:
 	petroleum_slab(site, Vector3(0, .026, 0), Vector2(6.42, 6.48))
-	var model := building_asset(site,
-		"res://Asset Sources/low-poly_gas_station__game-ready_3d_environment.glb", Vector3(0, .060, 0), 6.48)
-	if model != null:
-		model.scale.x *= 1.32
+	building_asset(site, CIVIC + "building_08_gas_station.glb", Vector3(0, .060, -.55), 5.65)
 	petroleum_slab(site, Vector3(0, .090, 2.63), Vector2(5.96, 1.24), true)
 	if not details:
 		return
-	var sign_label := Label3D.new()
-	sign_label.text = "وقود"
-	sign_label.font = CAIRO
-	sign_label.font_size = 60
-	sign_label.pixel_size = .005
-	sign_label.outline_size = 4
-	sign_label.modulate = Color("#ffe8bd")
-	sign_label.position = Vector3(.22, 1.86, 3.03)
-	site.add_child(sign_label)
-	petroleum_marker(site, "CarEntry", Vector3(-2.32, PETROLEUM_APRON_Y, 2.49))
-	petroleum_marker(site, "CarPump", Vector3(-.88, PETROLEUM_APRON_Y, 2.49))
-	petroleum_marker(site, "CarDeparture", Vector3(2.30, PETROLEUM_APRON_Y, 2.49))
+	petroleum_marker(site, "CarEntry", Vector3(-2.05, .16, 1.40))
+	petroleum_marker(site, "CarPump", Vector3(-.81, .18, 1.35))
+	petroleum_marker(site, "CarDeparture", Vector3(2.15, .16, 1.63))
 	petroleum_marker(site, "DeliveryDock", Vector3(2.30, PETROLEUM_APRON_Y, 1.70))
 	petroleum_frontage(site, "CarAccess", -2.32, 1.38, true)
 	petroleum_frontage(site, "CarExit", 2.30, 1.55, true)
@@ -3076,18 +3731,18 @@ func petroleum_anchor(id: String, socket: String) -> Vector3:
 	return marker.global_position if marker != null else Vector3.INF
 
 
-func petroleum_frontage(site: Node3D, socket: String, x: float, width: float, across_curb := false) -> void:
+func petroleum_frontage(site: Node3D, socket: String, x: float, width: float, across_curb := false, apron_depth := PETROLEUM_APRON_DEPTH) -> void:
 	var street: Vector3 = site.get_meta("frontage", Vector3.ZERO)
 	var local := site.basis.inverse() * street
 	var curb := local.z - ROAD_HALF_WIDTH - CURB_WIDTH
-	var edge := maxf(PETROLEUM_APRON_DEPTH, curb)
+	var edge := maxf(apron_depth, curb)
 	petroleum_marker(site, socket, Vector3(x, PETROLEUM_APRON_Y, edge))
-	if across_curb and curb >= PETROLEUM_APRON_DEPTH - .04:
-		var start := PETROLEUM_APRON_DEPTH - .015
+	if across_curb and curb >= apron_depth - .04:
+		var start := apron_depth - .015
 		var end := curb + CURB_WIDTH + .06
 		petroleum_slab(site, Vector3(x, .093, (start + end) * .5), Vector2(width, end - start), true)
-	elif curb - PETROLEUM_APRON_DEPTH > .08:
-		var start := PETROLEUM_APRON_DEPTH - .015
+	elif curb - apron_depth > .08:
+		var start := apron_depth - .015
 		petroleum_slab(site, Vector3(x, .026, (start + curb) * .5), Vector2(width, curb - start), true)
 
 
@@ -3097,38 +3752,27 @@ func petroleum_crude_ports(site: Node3D, half_width: float, z: float, height: fl
 
 
 func build_ore_yard(site: Node3D, plot: Dictionary, details: bool) -> void:
-	var ore: String = BasinEconomy.Industry.SILOS[plot.kind]
-	var base := fit_tile(SIDEWALK, Vector3(0, .035, 0), Vector2(4.5, 3.8), false, false, site)
-	tune_materials(base, Color("#978d7d"))
-	var walls := [
-		[Vector3(0, .10, -1.66), Vector2(4.4, .31)],
-		[Vector3(-2.05, .10, 0), Vector2(.31, 3.48)],
-		[Vector3(2.05, .10, 0), Vector2(.31, 3.48)],
-	]
-	for wall_data: Array in walls:
-		var wall := fit_tile(SIDEWALK, wall_data[0], wall_data[1], false, false, site)
-		if wall != null:
-			wall.scale.y = .82 / maxf(model_bounds(wall).size.y, .02)
-			tune_materials(wall, Color("#bcb3a4"))
-			for mesh: MeshInstance3D in wall.find_children("*", "MeshInstance3D", true, false):
-				mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
-	var positions := [Vector3(-.90, .12, -.58), Vector3(.72, .12, -.62), Vector3(-.15, .12, .54)]
-	for index in ore_yard_fill(plot):
-		var pile := building_asset(site, ORE_YARD_ROCK, positions[index], 1.46)
-		if pile != null:
-			pile.scale.y *= .67
-			pile.rotation.y = float(index) * 1.61
-			tune_materials(pile, BasinEconomy.Industry.TINTS[ore])
+	var base := fit_tile(SIDEWALK, Vector3(0, .035, 0), Vector2(5.2, 4.8), false, false, site)
+	tune_materials(base, Color("#b6a996"))
+	var silo := building_asset(site, CIVIC + "building_09_mineral_silo.glb", Vector3(0, .09, -.18), 4.45)
 	if details:
-		site.set_meta("pick_bounds", model_bounds(site))
-		var sign := Sprite3D.new()
-		sign.texture = load("res://game/ui/extraction/%s.png" % ore)
-		sign.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-		sign.shaded = false
-		sign.alpha_cut = SpriteBase3D.ALPHA_CUT_DISCARD
-		sign.pixel_size = .65 / sign.texture.get_width()
-		sign.position = Vector3(0, 1.15, -1.60)
-		site.add_child(sign)
+		store_pick_bounds(site, silo)
+
+
+func ore_store_parts(site: Node3D, tint: Color, pieces: Array) -> void:
+	var surface_builder := SurfaceTool.new()
+	surface_builder.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for piece: Array in pieces:
+		var box := BoxMesh.new()
+		box.size = piece[0]
+		surface_builder.append_from(box, 0, Transform3D(Basis(Vector3.UP, piece[3] if piece.size() > 3 else 0.0) * Basis(Vector3.RIGHT, piece[2]), piece[1]))
+	var finish := StandardMaterial3D.new()
+	finish.albedo_color = tint
+	finish.roughness = .86
+	surface_builder.set_material(finish)
+	var instance := MeshInstance3D.new()
+	instance.mesh = surface_builder.commit()
+	site.add_child(instance)
 
 
 func ore_yard_fill(plot: Dictionary) -> int:
@@ -3208,6 +3852,179 @@ func residential_garden(site: Node3D, depot := false) -> void:
 			building_asset(site, MEADOW_KIT + "Bush_Common.gltf", at + Vector3.BACK * .38, .35)
 
 
+func build_valley_garden(site: Node3D, cell: Vector2i) -> void:
+	var center_plaza := cell == Vector2i(1, -1)
+	var path := Curve3D.new()
+	path.bake_interval = .12
+	if cell == Vector2i(0, -1):
+		path.add_point(Vector3(-5.91, 0, -1.75), Vector3.ZERO, Vector3(2.2, 0, 0))
+		path.add_point(Vector3(3.5, 0, -.85), Vector3(-2.0, 0, -.95))
+	elif center_plaza:
+		path.add_point(Vector3(-3.5, 0, -.85), Vector3.ZERO, Vector3(1.75, 0, .83))
+		path.add_point(Vector3(3.5, 0, .85), Vector3(-1.75, 0, -.28))
+	elif cell.y == -1:
+		path.add_point(Vector3(-3.5, 0, .85), Vector3.ZERO, Vector3(2.1, 0, .30))
+		path.add_point(Vector3(.86, 0, 3.5), Vector3(0, 0, -1.2))
+	else:
+		path.add_point(Vector3(.86, 0, -3.5), Vector3.ZERO, Vector3(0, 0, 3.0))
+		path.add_point(Vector3(1.1, 0, 5.91), Vector3(0, 0, -2.0))
+	build_garden_walk(site, path, center_plaza)
+	site.set_meta("park_walk", path)
+	var perimeter := []
+	for i in 15:
+		var along := -3.27 + i * .467
+		if cell.y == -1:
+			perimeter.append([Vector3(.49, .39, .43), Vector3(along, .29, -3.16), 0.0])
+		if cell.x == 0 and absf(along + 1.75) > 1.25:
+			perimeter.append([Vector3(.43, .39, .49), Vector3(-3.16, .29, along), 0.0])
+		if cell.x == 2:
+			perimeter.append([Vector3(.43, .39, .49), Vector3(3.16, .29, along), 0.0])
+		if cell.y == 0 and absf(along - 1.1) > 1.27:
+			perimeter.append([Vector3(.49, .39, .43), Vector3(along, .29, 3.16), 0.0])
+	ore_store_parts(site, Color("#647935"), perimeter)
+	if center_plaza:
+		for layer in [[3.02, .065, .12, Color("#e2c49b")], [1.52, .12, .21, Color("#aa9478")],
+				[1.36, .23, .27, Color("#c2b39a")],
+				[1.19, .035, .388, Color("#4e9caa")], [.27, .40, .52, Color("#cfc1a7")],
+				[.34, .09, .72, Color("#d4c7ab")], [.047, .66, 1.06, Color("#c0e6e8")]]:
+			var basin := MeshInstance3D.new()
+			var ring := CylinderMesh.new()
+			ring.top_radius = layer[0]
+			ring.bottom_radius = layer[0]
+			ring.height = layer[1]
+			ring.radial_segments = 32
+			basin.mesh = ring
+			var material := StandardMaterial3D.new()
+			material.albedo_color = layer[3]
+			basin.material_override = valley_park_paving() if layer[0] == 3.02 else material
+			basin.position.y = layer[2]
+			site.add_child(basin)
+		for x in [-1.16, 1.16]:
+			for z in [-2.13, 2.13]:
+				var at := Vector3(x, .13, z)
+				var toward := -at
+				add_park_bench(site, at, atan2(toward.x, toward.z))
+		for x in [-2.32, 2.32]:
+			for z in [-1.85, 1.85]:
+				add_park_lantern(site, Vector3(x, .11, z))
+	var trees: Array[Vector3] = []
+	if cell.x == 0:
+		trees = [Vector3(-1.55, .11, 2.10), Vector3(.25, .11, 2.48)]
+	elif cell.x == 2 and cell.y == -1:
+		trees = [Vector3(.65, .11, -2.05), Vector3(2.30, .11, -2.19)]
+	for i in trees.size():
+		var tree := building_asset(site, MEADOW_KIT + "CommonTree_3.gltf", trees[i], 3.2 - i * .35)
+		if tree != null:
+			shade_tree(tree, Color("#849b43"))
+	if cell.x == 0 or cell.y == 0:
+		for side in [-1.0, 1.0]:
+			for i in 3:
+				var at := Vector3(-2.75 + i * .47, .10, -2.85 if side < 0 else -.62)
+				if cell.y == 0:
+					at = Vector3(1.1 + side * (1.23 + i * .17), .10, 3.62 - i * .45)
+				building_asset(site, MEADOW_KIT + "Bush_Common_Flowers.gltf", at, .70)
+
+
+func add_park_bench(site: Node3D, at: Vector3, yaw: float) -> void:
+	var bench := Node3D.new()
+	bench.name = "ParkBench"
+	bench.position = at
+	bench.rotation.y = yaw
+	site.add_child(bench)
+	var timber := []
+	var iron := []
+	for board in 4:
+		timber.append([Vector3(1.19, .047, .081), Vector3(0, .30, -.12 + board * .088), 0.0])
+	for board in 3:
+		timber.append([Vector3(1.19, .069, .046), Vector3(0, .41 + board * .081, -.18 - board * .021), -.18])
+	for x in [-.48, .48]:
+		iron.append([Vector3(.065, .065, .39), Vector3(x, .075, 0), 0.0])
+		iron.append([Vector3(.053, .49, .058), Vector3(x, .28, -.17), -.10])
+		iron.append([Vector3(.053, .29, .058), Vector3(x, .17, .13), .13])
+		iron.append([Vector3(.064, .055, .37), Vector3(x, .41, .015), 0.0])
+	ore_store_parts(bench, Color("#ad6937"), timber)
+	ore_store_parts(bench, Color("#35322e"), iron)
+
+
+func add_park_lantern(site: Node3D, at: Vector3) -> void:
+	var lantern := Node3D.new()
+	lantern.name = "ParkLantern"
+	lantern.position = at
+	site.add_child(lantern)
+	ore_store_parts(lantern, Color("#302f2a"), [
+		[Vector3(.23, .08, .23), Vector3(0, .04, 0), 0.0],
+		[Vector3(.13, .21, .13), Vector3(0, .15, 0), 0.0],
+		[Vector3(.054, 1.40, .054), Vector3(0, .81, 0), 0.0],
+		[Vector3(.20, .06, .20), Vector3(0, 1.50, 0), 0.0],
+		[Vector3(.30, .075, .30), Vector3(0, 1.78, 0), 0.0],
+		[Vector3(.07, .085, .07), Vector3(0, 1.85, 0), 0.0],
+	])
+	var frame := []
+	for x in [-.087, .087]:
+		for z in [-.087, .087]:
+			frame.append([Vector3(.023, .25, .023), Vector3(x, 1.64, z), 0.0])
+	ore_store_parts(lantern, Color("#38362d"), frame)
+	var glass := MeshInstance3D.new()
+	var pane := BoxMesh.new()
+	pane.size = Vector3(.16, .22, .16)
+	glass.mesh = pane
+	glass.position.y = 1.64
+	glass.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var amber := StandardMaterial3D.new()
+	amber.albedo_color = Color("#ffe1a0")
+	amber.emission_enabled = true
+	amber.emission = Color("#e7a74d")
+	amber.emission_energy_multiplier = .7
+	glass.material_override = amber
+	lantern.add_child(glass)
+	night_lighting.add_pool(site, at + Vector3.UP * 1.62, Color("#ffca79"), 1.75, .48, 0.0)
+
+
+func valley_park_paving() -> StandardMaterial3D:
+	if not ground_materials.has("valley_park_paving"):
+		var stone := StandardMaterial3D.new()
+		stone.albedo_texture = load("res://game/materials/ground/valley_park_paving.png")
+		stone.uv1_triplanar = true
+		stone.uv1_world_triplanar = true
+		stone.uv1_scale = Vector3.ONE * .36
+		stone.roughness = .88
+		ground_materials["valley_park_paving"] = stone
+	return ground_materials["valley_park_paving"]
+
+
+func build_garden_walk(site: Node3D, path: Curve3D, plaza: bool) -> void:
+	var paving := SurfaceTool.new()
+	paving.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var points := path.get_baked_points()
+	var edges: Array[Vector3] = []
+	var hedge := []
+	var curb := []
+	for i in points.size():
+		var tangent := (points[mini(i + 1, points.size() - 1)] - points[maxi(i - 1, 0)]).normalized()
+		var across := Vector3(-tangent.z, 0, tangent.x)
+		for side: float in [-1.0, 1.0]:
+			edges.append(points[i] + across * side * 1.03 + Vector3.UP * .12)
+			if i % 3 != 0 or i == 0 or i >= points.size() - 3:
+				continue
+			var at := points[i] + across * side * 1.23
+			if plaza and at.length() < 3.14:
+				continue
+			var yaw := atan2(-tangent.z, tangent.x)
+			curb.append([Vector3(.42, .11, .36), at + Vector3.UP * .16, 0.0, yaw])
+			hedge.append([Vector3(.43, .36, .33), at + Vector3.UP * .35, 0.0, yaw])
+	for i in range(2, edges.size(), 2):
+		for index: int in [i - 2, i, i + 1, i - 2, i + 1, i - 1]:
+			paving.set_normal(Vector3.UP)
+			paving.add_vertex(edges[index])
+	paving.set_material(valley_park_paving())
+	var walkway := MeshInstance3D.new()
+	walkway.mesh = paving.commit()
+	walkway.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	site.add_child(walkway)
+	ore_store_parts(site, Color("#c6aa81"), curb)
+	ore_store_parts(site, Color("#53682d"), hedge)
+
+
 func frontage_path(site: Node3D, origin: Vector3, endpoint: Vector3, width: float) -> void:
 	var path_axis := endpoint - origin
 	if path_axis.length() <= .08:
@@ -3233,6 +4050,42 @@ func shade_tree(tree: Node3D, foliage: Color) -> void:
 			material.metallic = 0.0
 			material.roughness = 1.0
 			mesh.set_surface_override_material(index, material)
+
+
+func grade_civic_model(model: Node3D, market := false) -> void:
+	for child in model.find_children("*", "MeshInstance3D", true, false):
+		var part := child as MeshInstance3D
+		if part.mesh == null:
+			continue
+		for index in part.mesh.get_surface_count():
+			var original := part.get_active_material(index) as StandardMaterial3D
+			if original == null:
+				continue
+			if not civic_palette.has(original):
+				var material := original.duplicate() as StandardMaterial3D
+				var color := original.albedo_color
+				var neutral := Color(color.get_luminance(), color.get_luminance(), color.get_luminance(), color.a)
+				material.albedo_color = color.lerp(neutral, .24) * Color("#d9d0c4")
+				if market and original.resource_name in ["Concrete_Mid", "Concrete_Light"]:
+					material.albedo_texture = null
+					material.albedo_color = Color("#46433e")
+					material.metallic = 0.0
+					material.roughness = .94
+				if original.resource_name in ["Glass_CurtainWall", "Glass_Smoked", "Metal_Iron", "Stone_Charcoal"]:
+					material.metallic = minf(material.metallic, .18)
+					material.roughness = maxf(material.roughness, .34)
+					material.albedo_color = color.lerp(Color("#839caf"), .28)
+				if original.resource_name.begins_with("Mine_Cliff") or original.resource_name == "Mine_Mountain_Peak":
+					material.albedo_color = color.lerp(neutral, .38) * Color("#b8b2a3")
+				if original.resource_name == "Solar_Panel_Grid":
+					material.albedo_color = Color.WHITE
+					material.metallic = .04
+					material.roughness = .54
+					material.emission_enabled = true
+					material.emission = Color("#386a9c")
+					material.emission_energy_multiplier = .22
+				civic_palette[original] = material
+			part.set_surface_override_material(index, civic_palette[original])
 
 
 func tune_materials(model: Node3D, tint: Color) -> void:
@@ -3268,7 +4121,7 @@ func add_farm_beds(site: Node3D) -> void:
 		if soil == null:
 			return
 		soil.scale.y *= .18
-		tune_materials(soil, Color("#8c6f56"))
+		tune_materials(soil, Color("#d8c3a2"))
 		farm_bed_mesh = merge_static_mesh_parts(soil)
 		farm_bed_transform = soil.transform
 		soil.free()
@@ -3313,7 +4166,7 @@ func crop_rows(site: Node3D, corn: bool, growth: int) -> void:
 
 	var stems := Vector2i(3, 5) if corn else Vector2i(5, 8)
 	var height_steps := [.34, .56, .91, 1.37] if corn else [.16, .31, .51, .72]
-	var height := float(height_steps[stage - 1]) * (1.08 if ripe else 1.0)
+	var height := float(height_steps[stage - 1]) * (1.08 if ripe else 1.0) * CROP_DISPLAY_SCALE
 	var scale_per_stem := height / float(template.height)
 	# Leave enough width for the ears to read as a golden crop canopy.
 	var foliage_width := 1.45 if corn else (2.1 if stage < 3 else 2.75)
@@ -3344,19 +4197,90 @@ func crop_rows(site: Node3D, corn: bool, growth: int) -> void:
 	site.set_meta("cropped_beds", batch)
 
 
-func add_crop_bed_images(site: Node3D, corn: bool) -> bool:
-	if not crop_bed_materials.has(corn):
-		var sheet := load(CROP_BED_SHEET) as Texture2D
+var crop_block_meshes: Dictionary = {}
+
+
+func add_crop_block_models(site: Node3D, kind: String, growth: int) -> bool:
+	var path := FARM + "crop_blocks/%s.glb" % kind
+	if not site.is_inside_tree() or not ResourceLoader.exists(path):
+		return false
+	var mesh: ArrayMesh = crop_block_meshes.get(kind)
+	if mesh == null:
+		var scene := load(path) as PackedScene
+		var sample := scene.instantiate() as Node3D
+		site.add_child(sample)
+		mesh = merge_static_mesh_parts(sample)
+		site.remove_child(sample)
+		sample.queue_free()
+		if mesh == null:
+			return false
+		for surface in mesh.get_surface_count():
+			var original := mesh.surface_get_material(surface) as StandardMaterial3D
+			if original == null:
+				continue
+			var muted := original.duplicate() as StandardMaterial3D
+			muted.albedo_color *= Color(.82, .85, .83)
+			muted.roughness = maxf(muted.roughness, .78)
+			mesh.surface_set_material(surface, muted)
+		crop_block_meshes[kind] = mesh
+	var bounds := mesh.get_aabb()
+	var grain := kind in ["field", "cornfield"]
+	var rows_per_bed := 3 if grain else 1
+	var growth_scale := lerpf(.32, 1.0, clampf(growth / 60.0, 0.0, 1.0))
+	var sx := FARM_BED_SIZE.x * .83 / maxf(bounds.size.x, .01)
+	var sz := FARM_BED_SIZE.y * .83 / maxf(bounds.size.z, .01)
+	var orchard := kind in ["apple", "orange"]
+	var uniform_width := minf(sx, sz)
+	var scale_axes := Vector3(sx, uniform_width * growth_scale * (.82 if grain else 1.0), sz / rows_per_bed)
+	if orchard:
+		scale_axes = Vector3.ONE * minf(uniform_width, 2.25 / maxf(bounds.size.y, .01)) * growth_scale
+	var offset := Vector3(bounds.get_center().x, bounds.position.y, bounds.get_center().z) * scale_axes
+	var batch := MultiMesh.new()
+	batch.transform_format = MultiMesh.TRANSFORM_3D
+	batch.mesh = mesh
+	batch.instance_count = BasinEconomy.FARM_BED_COUNT * rows_per_bed
+	for slot in BasinEconomy.FARM_BED_COUNT:
+		var bed := farm_bed_at(BasinEconomy.FARM_BED_COUNT - 1 - slot)
+		for row in rows_per_bed:
+			var depth := FARM_BED_SIZE.y * .86 / rows_per_bed
+			var at := Vector3(bed.x, .16, bed.y + (row - (rows_per_bed - 1) * .5) * depth)
+			batch.set_instance_transform(slot * rows_per_bed + row, Transform3D(Basis.from_scale(scale_axes), at - offset))
+	var plants := MultiMeshInstance3D.new()
+	plants.multimesh = batch
+	plants.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	site.add_child(plants)
+	site.set_meta("cropped_beds", batch)
+	return true
+
+
+func add_crop_bed_images(site: Node3D, kind: String, growth: int) -> bool:
+	var legacy := kind in ["field", "cornfield"]
+	var corn := kind == "cornfield"
+	var complete_bed := not legacy and growth >= 60
+	var material_key := kind + "_ripe" if complete_bed else kind
+	if not crop_bed_materials.has(material_key):
+		var path := "res://game/ui/crops/plants/%s.png" % kind
+		if legacy:
+			path = CROP_BED_SHEET
+		elif complete_bed:
+			path = "res://game/ui/crops/beds/%s.png" % kind
+		var sheet := load(path) as Texture2D
 		if sheet == null:
 			return false
 		var material := ShaderMaterial.new()
-		material.shader = CROP_BED_SHADER
-		material.set_shader_parameter("bed_sheet", sheet)
-		material.set_shader_parameter("sheet_row", float(corn))
+		material.shader = CROP_BED_SHADER if legacy or complete_bed else preload("res://game/materials/crop_bed_sprite.gdshader")
+		if legacy or complete_bed:
+			material.set_shader_parameter("bed_sheet", sheet)
+			material.set_shader_parameter("sheet_row", float(corn))
+			material.set_shader_parameter("standalone_bed", complete_bed)
+			if complete_bed:
+				material.set_shader_parameter("frame_pixels", Vector4(56, 8, 430, 462))
+		else:
+			material.set_shader_parameter("crop_sprite", sheet)
 		material.set_shader_parameter("night_amount", maxf(shown_night, 0.0))
 		if corn:
 			material.set_shader_parameter("bed_center_pixels", Vector2(279, 273))
-		crop_bed_materials[corn] = material
+		crop_bed_materials[material_key] = material
 
 	var batch := MultiMesh.new()
 	batch.transform_format = MultiMesh.TRANSFORM_3D
@@ -3364,19 +4288,30 @@ func add_crop_bed_images(site: Node3D, corn: bool) -> bool:
 	var card := QuadMesh.new()
 	card.size = Vector2.ONE
 	batch.mesh = card
-	batch.instance_count = FARM_BEDS.x * FARM_BEDS.y
+	var seedlings := not legacy and not complete_bed
+	var plants_per_bed := 6 if seedlings else 1
+	batch.instance_count = BasinEconomy.FARM_BED_COUNT * plants_per_bed
+	var growth_scale: float = [.34, .53, .72, .89, 1.0][mini(4, floori(growth / 15.0))]
 	# Draw the last bed first so reducing the instance count uncovers harvested soil in work order.
-	for index in BasinEconomy.FARM_BED_COUNT:
-		var bed := farm_bed_at(BasinEconomy.FARM_BED_COUNT - 1 - index)
-		var card_size := Vector3(FARM_BED_SIZE.x, 1, FARM_BED_SIZE.y)
-		var base := Vector3(bed.x, .16, bed.y)
-		batch.set_instance_transform(index, Transform3D(Basis.from_scale(card_size), base))
-		batch.set_instance_custom_data(index, Color(.82 + fposmod(float(index) * .618, .18), 0, 0, 1))
+	for slot in BasinEconomy.FARM_BED_COUNT:
+		var bed := farm_bed_at(BasinEconomy.FARM_BED_COUNT - 1 - slot)
+		for plant in plants_per_bed:
+			var index := slot * plants_per_bed + plant
+			var size := Vector3(FARM_BED_SIZE.x, 1, FARM_BED_SIZE.y)
+			var base := Vector3(bed.x, .16, bed.y)
+			var variation := fposmod(float(index) * .618, 1.0)
+			if seedlings:
+				base.x += -.43 if plant % 2 == 0 else .43
+				base.z += (floori(plant / 2.0) - 1) * .70
+				base.x += (variation - .5) * .10
+				size = Vector3(.86, .87, 1.0) * growth_scale * lerpf(.90, 1.07, variation)
+			batch.set_instance_transform(index, Transform3D(Basis.from_scale(size * CROP_DISPLAY_SCALE), base))
+			batch.set_instance_custom_data(index, Color(.82 + variation * .18, growth_scale, 0, 1))
 	var plants := MultiMeshInstance3D.new()
 	plants.name = "CropBedImages"
 	plants.multimesh = batch
 	plants.custom_aabb = AABB(Vector3(-3.65, -.10, -3.65), Vector3(7.3, 2.8, 7.3))
-	plants.material_override = crop_bed_materials[corn]
+	plants.material_override = crop_bed_materials[material_key]
 	plants.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	site.add_child(plants)
 	site.set_meta("cropped_beds", batch)
@@ -3429,6 +4364,20 @@ func crop_template(site: Node3D, kind: String, stage: int, ripe: bool) -> Dictio
 
 
 func patrol(site: Node3D, path: String, start: Vector3, finish: Vector3, scale_value: float, seconds: float) -> StreetMotion:
+	var person := make_walker(site, path, start, scale_value)
+	if person == null:
+		return null
+	var heading := atan2((finish-start).x, (finish-start).z)
+	person.rotation.y = heading
+	var cycle := person.create_tween().set_loops()
+	cycle.tween_property(person, "position", finish, seconds)
+	cycle.tween_property(person, "rotation:y", heading + PI, .2)
+	cycle.tween_property(person, "position", start, seconds)
+	cycle.tween_property(person, "rotation:y", heading, .2)
+	return person
+
+
+func make_walker(site: Node3D, path: String, start: Vector3, scale_value: float) -> StreetMotion:
 	var person := Motion.new()
 	site.add_child(person)
 	person.position = start
@@ -3439,15 +4388,8 @@ func patrol(site: Node3D, path: String, start: Vector3, finish: Vector3, scale_v
 	character.scale = Vector3.ONE
 	var character_height := model_bounds(character).size.y
 	if character_height > .001:
-		character.scale = Vector3.ONE * (scale_value * 1.53 / character_height)
+		character.scale = Vector3.ONE * (scale_value * 1.32 / character_height)
 	person.set_walker(character)
-	var heading := atan2((finish-start).x, (finish-start).z)
-	person.rotation.y = heading
-	var cycle := person.create_tween().set_loops()
-	cycle.tween_property(person, "position", finish, seconds)
-	cycle.tween_property(person, "rotation:y", heading + PI, .2)
-	cycle.tween_property(person, "position", start, seconds)
-	cycle.tween_property(person, "rotation:y", heading, .2)
 	return person
 
 
@@ -3600,6 +4542,7 @@ func redraw_links(data: BasinEconomy) -> void:
 		else:
 			drops[service].tapped_site = id
 	batch_settled_poles(settled_poles)
+	batch_settled_power_spans(spans)
 	installed_poles = poles
 	power_pole_points.clear()
 	for point: Vector3 in poles:
@@ -3922,6 +4865,40 @@ func add_pole(point: Vector3, parent: Node3D, animate := false) -> Node3D:
 		install.tween_interval(.18)
 		install.tween_property(pole, "scale:y", final_scale.y, .52).set_trans(Tween.TRANS_CUBIC)
 	return pole
+
+
+func batch_settled_power_spans(spans: Dictionary) -> void:
+	var groups := {}
+	for wire: Dictionary in spans.values():
+		var span: Node3D = wire.node
+		if not span.visible:
+			continue
+		for child: Node in span.get_children():
+			if not child is MultiMeshInstance3D:
+				continue
+			var cable := child as MultiMeshInstance3D
+			var mesh := cable.multimesh
+			for i in mesh.instance_count:
+				var transform := span.transform * cable.transform * mesh.get_instance_transform(i)
+				var sector := Vector2i(floori(transform.origin.x / 56.0), floori(transform.origin.z / 56.0))
+				var key := [sector, mesh.mesh, cable.material_override]
+				groups.get_or_add(key, []).append(transform)
+			span.remove_child(cable)
+			cable.queue_free()
+	for key: Array in groups:
+		var transforms: Array = groups[key]
+		var batch := MultiMesh.new()
+		batch.transform_format = MultiMesh.TRANSFORM_3D
+		batch.mesh = key[1]
+		batch.instance_count = transforms.size()
+		for i in transforms.size():
+			batch.set_instance_transform(i, transforms[i])
+		var instance := MultiMeshInstance3D.new()
+		instance.name = "PowerCableSector"
+		instance.multimesh = batch
+		instance.material_override = key[2]
+		instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		links.add_child(instance)
 
 
 func add_span(a: Vector3, b: Vector3, parent: Node3D, color: Color) -> PackedVector3Array:

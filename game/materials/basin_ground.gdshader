@@ -84,13 +84,13 @@ void fragment() {
 	float grass_patches = pasture_weights.y;
 	vec3 turf = texture(short_grass, world * .19).rgb;
 	meadow = mix(turf, meadow, smoothstep(.23, .80, grass_patches) * .14 + .85);
-	// Keep the old meadow's sunny palette while retaining fine grass texture.
+	// Match the warm reference while retaining the fine grass texture.
 	float grass_value = dot(meadow, vec3(.2126, .7152, .0722));
 	float turf_detail = dot(turf, vec3(.2126, .7152, .0722));
 	float grain = clamp((grass_value - .24) * .57, -.065, .09)
 		+ clamp((turf_detail - .09) * .85, -.035, .035);
-	vec3 sunny_meadow = vec3(.217, .395, .0045)
-		+ vec3(.91, 1.02, .025) * grain
+	vec3 sunny_meadow = vec3(.164, .280, .013)
+		+ vec3(1.03, 1.16, .075) * grain
 		+ vec3(.023, .023, .001) * pasture_bands;
 	sunny_meadow = max(sunny_meadow, vec3(.001));
 	if (OUTPUT_IS_SRGB) {

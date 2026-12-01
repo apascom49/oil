@@ -2,6 +2,7 @@ extends Node3D
 
 const RESIDENTS := ["res://game/models/city_lod/men-casual.glb", "res://game/models/city_lod/women-casual.glb"]
 const FarmWorkers = preload("res://game/farm_workers.gd")
+const AnimalPens = preload("res://game/animal_pens.gd")
 const FARM_TRUCK := "res://game/models/city_lod/Pickup Truck.glb"
 const CAR_MODELS := [
 	["res://game/models/city_lod/NormalCar1.glb", 1.62, .10],
@@ -18,8 +19,8 @@ const MINE_WHEELS: Array[String] = ["wheel_FL_mesh", "wheel_FR_mesh", "wheel_ML_
 	"wheel_MR_mesh", "wheel_RL_mesh", "wheel_RR_mesh"]
 const DESTINATIONS := ["market", "school", "hospital", "park", "field", "grain_silo", "hub"]
 const CAR_TANK_LITRES := 24.0
-const CAR_FUEL_PER_METRE := .066
-const CAR_FUEL_RESERVE := 3.0
+const CAR_FUEL_PER_METRE := .035
+const CAR_FUEL_RESERVE := 1.5
 const CAR_REFUEL_SECONDS := 2.6
 const LANE_OFFSET := .44
 const WHEEL_HEIGHT := .045
@@ -31,6 +32,11 @@ const DRIVEWAY_RADIUS := 3.75
 const DRIVEWAY_DEPARTURE_LENGTH := 4.45
 const DRIVEWAY_ARRIVAL_APPROACH := 6.2
 const PICKUP_BED_FLOOR := .250
+const LIVESTOCK_TRUCK_SCALE := .88
+const LIVESTOCK_BED := Vector3(0, PICKUP_BED_FLOOR, -.39) * LIVESTOCK_TRUCK_SCALE
+const LIVESTOCK_RAMP := Vector3(0, .06, -1.45) * LIVESTOCK_TRUCK_SCALE
+const PARK_CELLS := [Vector2i(0, -1), Vector2i(1, -1), Vector2i(2, -1), Vector2i(2, 0)]
+const PARK_ENTRANCES := [Vector2i(-1, -1), Vector2i(2, 1)]
 
 var basin: Node3D
 var last_city: BasinEconomy
@@ -39,6 +45,8 @@ var last_roads := {}
 var last_lots := {}
 var last_legacy := false
 var walkers := {}
+var park_visitors: Array[StreetMotion] = []
+var park_layout: Array[Transform3D] = []
 var vehicles := {}
 var farm_workers := FarmWorkers.new()
 var street_turns := {}
@@ -68,6 +76,17 @@ func _ready() -> void:
 	farm_workers.name = "FarmWorkers"
 	farm_workers.basin = basin
 	add_child(farm_workers)
+
+
+func update_pedestrian_detail() -> void:
+	var show_people: bool = basin.camera.size <= 38.0
+	for entry: Array in walkers.values():
+		var walker: StreetMotion = entry[1]
+		walker.visible = show_people
+		walker.set_process(show_people)
+	for visitor: StreetMotion in park_visitors:
+		visitor.visible = show_people
+		visitor.set_process(show_people)
 
 
 func sync(city: BasinEconomy, roads: Dictionary, lots: Dictionary) -> void:
@@ -109,16 +128,22 @@ func sync(city: BasinEconomy, roads: Dictionary, lots: Dictionary) -> void:
 	homes.sort_custom(func(a: String, b: String) -> bool:
 		return focus.distance_squared_to(lots[a][1]) < focus.distance_squared_to(lots[b][1]))
 	var visible_lots := homes.slice(0, 7)
+	sync_park_visitors(roads, focus, not homes.is_empty())
 	prune(walkers, visible_lots)
 	for id: String in visible_lots:
 		if not walkers.has(id) or walkers[id][0] != lots[id]:
 			remove_actor(walkers, id)
 			add_walker(city, id, lots[id])
 
-	var drivers := homes.slice(0, 4)
-	# Finish a live fuel stop before recycling the car for a distant camera sector.
+	var drivers: Array[String] = []
+	# Keep each car with its home when the camera moves or a building changes.
 	for id: String in vehicles:
-		if id in homes and id not in drivers and vehicles[id][2].mode in ["to_pump", "refueling", "from_pump"]:
+		if id in homes:
+			drivers.append(id)
+	for id: String in homes:
+		if drivers.size() >= 4:
+			break
+		if id not in drivers:
 			drivers.append(id)
 	prune(vehicles, drivers)
 	if drivers.is_empty():
@@ -156,6 +181,76 @@ func sync(city: BasinEconomy, roads: Dictionary, lots: Dictionary) -> void:
 		trips[id] = trip
 	for id: String in drivers:
 		update_vehicle(city, id, lots[id], trips[id])
+
+
+func sync_park_visitors(roads: Dictionary, focus: Vector3, has_residents: bool) -> void:
+	var gardens: Array[Node3D] = []
+	var layout: Array[Transform3D] = []
+	if has_residents and focus.distance_squared_to(street_point(PARK_CELLS[1])) < 56.0 * 56.0 \
+			and roads.has(PARK_ENTRANCES[0]) and roads.has(PARK_ENTRANCES[1]):
+		for cell: Vector2i in PARK_CELLS:
+			var id: String = BasinEconomy.SITE_INDEX[cell]
+			if not basin.props.has(id):
+				break
+			var site: Node3D = basin.props[id][1]
+			if not site.has_meta("park_walk"):
+				break
+			gardens.append(site)
+			layout.append(site.global_transform)
+	if gardens.size() != PARK_CELLS.size():
+		layout.clear()
+	if layout == park_layout:
+		return
+	for visitor: StreetMotion in park_visitors:
+		remove_child(visitor)
+		visitor.queue_free()
+	park_visitors.clear()
+	park_layout = layout
+	if layout.is_empty():
+		return
+
+	var route := Curve3D.new()
+	append_park_lane(route, gardens, false)
+	var far_entrance := route.get_baked_length()
+	append_park_lane(route, gardens, true)
+	route.add_point(route.get_point_position(0))
+	for i in 2:
+		var visitor: StreetMotion = basin.make_walker(self, RESIDENTS[i], route.get_point_position(0), .72)
+		if visitor == null:
+			continue
+		visitor.name = "ParkVisitor%d" % (i + 1)
+		visitor.drive(route, .87, Vector2(0.0, far_entrance), 0.0, true)
+		visitor.wait_times = Vector2(1.2, 1.2)
+		visitor.wait_remaining = 0.0
+		visitor.route_distance = 1.1 if i == 0 else far_entrance * .68
+		visitor.transform = visitor.sample_route_pose(visitor.route_distance)
+		park_visitors.append(visitor)
+
+
+func append_park_lane(route: Curve3D, gardens: Array[Node3D], returning: bool) -> void:
+	for step in gardens.size():
+		var index := gardens.size() - 1 - step if returning else step
+		var site := gardens[index]
+		var walk: Curve3D = site.get_meta("park_walk")
+		var length := walk.get_baked_length()
+		var samples := ceili(length / .28)
+		for i in samples + 1:
+			var distance := length * float(i) / samples
+			if returning:
+				distance = length - distance
+			var point := walk.sample_baked(distance)
+			var before := walk.sample_baked(maxf(0.0, distance - .12))
+			var after := walk.sample_baked(minf(length, distance + .12))
+			var tangent := (after - before).normalized()
+			var side := -1.0 if returning else 1.0
+			point += Vector3(-tangent.z, 0.0, tangent.x) * (.36 * side)
+			if index == 1 and absf(point.x) < 2.15:
+				# Follow opposite sides of the fountain on the paving.
+				var rim := sqrt(maxf(0.0, 1.88 * 1.88 - point.x * point.x))
+				var blend := smoothstep(1.8, 2.15, absf(point.x))
+				point.z = lerpf(side * maxf(.44, rim), point.z, blend)
+			point.y = .14
+			route.add_point(to_local(site.to_global(point)))
 
 
 func prune(actors: Dictionary, keep: Array) -> void:
@@ -421,7 +516,7 @@ func traffic_blocker(driver: StreetMotion, pose: Transform3D, reserve_turn: bool
 	if is_instance_valid(grain_truck) and grain_truck != driver and grain_truck.visible:
 		if vehicle_overlap(pose, driver.vehicle_half_size, grain_truck.transform, grain_truck.vehicle_half_size):
 			return grain_truck
-		if entering_turn and pickup_on_road and not grain_truck.waiting_to_join and not driveway_reserved(grain_truck.position) and traffic_turn(grain_truck.position) == zone:
+		if entering_turn and pickup_on_road and not grain_truck.waiting_to_join and grain_truck.yielding_to != driver and not driveway_reserved(grain_truck.position) and traffic_turn(grain_truck.position) == zone:
 			turn_owner = grain_truck
 	for entry: Dictionary in freight_trucks.values():
 		var other: StreetMotion = entry.driver
@@ -429,7 +524,7 @@ func traffic_blocker(driver: StreetMotion, pose: Transform3D, reserve_turn: bool
 			continue
 		if vehicle_overlap(pose, driver.vehicle_half_size, other.transform, other.vehicle_half_size):
 			return other
-		if entering_turn and entry.distance < entry.length and traffic_turn(other.position) == zone:
+		if entering_turn and entry.distance < entry.length and other.yielding_to != driver and traffic_turn(other.position) == zone:
 			turn_owner = other
 	return turn_owner
 
@@ -465,19 +560,20 @@ func resolve_traffic(delta: float) -> void:
 					driver.note_traffic_block(null, 0.0)
 			else:
 				yield_for(driver.blocked_by, priority)
-	if pickup_on_road and is_instance_valid(grain_truck) and grain_truck.blocked_seconds >= .58:
-		yield_for(grain_truck.blocked_by, grain_truck)
-	for freight: Dictionary in freight_trucks.values():
-		var driver: StreetMotion = freight.driver
-		if driver.visible and freight.distance < freight.length and driver.blocked_seconds >= .58:
-			yield_for(driver.blocked_by, driver)
-	# Cars that form a cycle can't resolve it by waiting at their stop lines.
-	for id: String in vehicles:
-		var driver: StreetMotion = vehicles[id][1]
+	# A blocked cycle needs one vehicle to clear its path. Ordinary queues keep their order.
+	var moving: Array[StreetMotion] = []
+	for entry: Array in vehicles.values():
+		moving.append(entry[1])
+	for entry: Dictionary in freight_trucks.values():
+		if entry.distance < entry.length:
+			moving.append(entry.driver)
+	if pickup_on_road and is_instance_valid(grain_truck):
+		moving.append(grain_truck)
+	for driver: StreetMotion in moving:
 		if driver.blocked_seconds < .9 or is_instance_valid(driver.yielding_to):
 			continue
 		var blocked_by := driver.blocked_by
-		for hop in vehicles.size():
+		for hop in moving.size():
 			if not is_instance_valid(blocked_by) or is_instance_valid(blocked_by.yielding_to) or blocked_by.blocked_seconds < .9:
 				break
 			if blocked_by == driver:
@@ -496,13 +592,20 @@ func yield_progress(priority: StreetMotion, start: float) -> float:
 
 
 func yield_for(driver: StreetMotion, priority: StreetMotion) -> void:
-	if not is_instance_valid(driver) or driver == priority or driver.route_length < .01 or driver.route_arrived or driver.waiting_to_join or is_instance_valid(driver.yielding_to):
+	if not is_instance_valid(driver) or driver == priority or driver.waiting_to_join or is_instance_valid(driver.yielding_to) or is_instance_valid(priority.yielding_to):
+		return
+	var auxiliary: Curve3D = driver.get_meta("traffic_path", null) if driver.has_meta("traffic_path") else null
+	if auxiliary == null and (driver.route_length < .01 or driver.route_arrived):
+		return
+	if auxiliary != null and driver.route_distance >= auxiliary.get_baked_length() - .035:
+		return
+	var behind := gap_along_route(driver, priority, -1.0)
+	var ahead := gap_along_route(driver, priority, 1.0)
+	if maxf(behind, ahead) < .12:
 		return
 	var distance := truck_distance if priority == grain_truck else priority.route_distance
 	traffic_yields[driver] = {"age": 0.0, "distance": distance, "truck_leg": truck_leg}
 	driver.yielding_to = priority
-	var behind := gap_along_route(driver, priority, -1.0)
-	var ahead := gap_along_route(driver, priority, 1.0)
 	driver.yield_direction = 1.0 if ahead > behind else -1.0
 	driver.yield_distance_left = YIELD_CLEARANCE
 	driver.wait_remaining = 0.0
@@ -510,11 +613,36 @@ func yield_for(driver: StreetMotion, priority: StreetMotion) -> void:
 
 
 func gap_along_route(driver: StreetMotion, priority: StreetMotion, direction: float) -> float:
+	var auxiliary: Curve3D = driver.get_meta("traffic_path") if driver.has_meta("traffic_path") else null
 	for step: float in [.12, .36, .72, 1.2, 1.8, 2.5, 3.3, YIELD_CLEARANCE]:
-		var pose := driver.sample_route_pose(driver.route_offset(driver.route_distance + step * direction))
-		if vehicle_overlap(pose, driver.vehicle_half_size, priority.transform, priority.vehicle_half_size):
+		var distance := driver.route_distance + step * direction
+		if auxiliary != null and (distance < 0.0 or distance > auxiliary.get_baked_length()):
+			return maxf(0.0, step - .12)
+		var pose := delivery_pose(auxiliary, distance, driver.rotation.y) if auxiliary != null else driver.sample_route_pose(driver.route_offset(distance))
+		if traffic_blocker(driver, pose, false) != null or vehicle_overlap(pose, driver.vehicle_half_size, priority.transform, priority.vehicle_half_size):
 			return step - .12
 	return YIELD_CLEARANCE
+
+
+func clear_freight_path(driver: StreetMotion, path: Curve3D, distance: float, delta: float) -> float:
+	var remaining := minf(driver.yield_distance_left, delta * 1.12)
+	while remaining > .00001:
+		var step := minf(.10, remaining)
+		var next := clampf(distance + driver.yield_direction * step, 0.0, path.get_baked_length())
+		if is_equal_approx(next, distance):
+			driver.yield_distance_left = 0.0
+			break
+		var pose := delivery_pose(path, next, driver.rotation.y)
+		var blocker := traffic_blocker(driver, pose, false)
+		if blocker != null:
+			driver.note_traffic_block(blocker, delta)
+			return distance
+		driver.transform = pose
+		driver.yield_distance_left -= absf(next - distance)
+		distance = next
+		remaining -= step
+	driver.note_traffic_block(null, 0.0)
+	return distance
 
 
 func vehicle_overlap(a: Transform3D, a_size: Vector2, b: Transform3D, b_size: Vector2) -> bool:
@@ -539,7 +667,14 @@ func update_vehicle(city: BasinEconomy, id: String, lot: Array, trip: Array[Vect
 	var entry: Array = vehicles.get(id, [])
 	if not entry.is_empty() and entry[0] == signature:
 		return
-	if not entry.is_empty() and entry[2].mode != "commute" and entry[2].mode != "parked":
+	if not entry.is_empty():
+		var car: Dictionary = entry[2]
+		car.park = parking_spot(city, lot)
+		if car.trip != trip:
+			car.pending_trip = trip.duplicate()
+		else:
+			car.erase("pending_trip")
+		entry[0] = signature
 		return
 	var parked := parking_spot(city, lot)
 	if trip.size() <= 1 and not parked.is_finite():
@@ -641,6 +776,16 @@ func resume_car(driver: StreetMotion, car: Dictionary) -> void:
 
 
 func settle_stopped_car(city: BasinEconomy, id: String, driver: StreetMotion, car: Dictionary, at_home: bool) -> void:
+	if car.has("pending_trip"):
+		var replacement: Array[Vector2i] = car.pending_trip
+		car.erase("pending_trip")
+		car.trip = replacement
+		car.journey = traffic_trip(trip_points(replacement)) if replacement.size() > 1 else {}
+		# Reconnect from the current pose before starting the new loop.
+		driver.route_arrived = true
+		driver.moving_speed = 0.0
+		car.mode = "parked"
+		at_home = false
 	if car.journey.is_empty() or car.retry > 0.0:
 		return
 	var loop: Curve3D = car.journey.path
@@ -648,6 +793,8 @@ func settle_stopped_car(city: BasinEconomy, id: String, driver: StreetMotion, ca
 	var next_trip := loop.get_baked_length() * CAR_FUEL_PER_METRE
 	car.retry = 1.2
 	if fuel < minf(CAR_TANK_LITRES - 2.0, next_trip + CAR_FUEL_RESERVE + 4.0) and try_car_fuel_stop(city, id, driver, car):
+		return
+	if Time.get_ticks_msec() >= int(car.get("next_shopping", 0)) and try_market_stop(city, id, driver, car, fuel):
 		return
 	if fuel >= next_trip + CAR_FUEL_RESERVE:
 		if not at_home:
@@ -668,6 +815,34 @@ func settle_stopped_car(city: BasinEconomy, id: String, driver: StreetMotion, ca
 	var pose := Transform3D(Basis(Vector3.UP, arrival_yaw), spot)
 	driver.follow_path(car_short_path(driver, pose), 1.28)
 	car.mode = "park_home"
+
+
+func try_market_stop(city: BasinEconomy, id: String, driver: StreetMotion, car: Dictionary, fuel: float) -> bool:
+	car.next_shopping = Time.get_ticks_msec() + 45000
+	for market: String in last_lots:
+		if last_lots[market][0] != "market" or not city.operating(market):
+			continue
+		if not basin.petroleum_anchor(market, "MarketBay").is_finite():
+			continue
+		var occupied := false
+		for other: Array in vehicles.values():
+			if other[2].get("market", "") == market:
+				occupied = true
+				break
+		if occupied:
+			continue
+		var cells := city.freight_route(id, market)
+		if cells.is_empty():
+			continue
+		var trip := {"from": id, "to": market, "cells": cells, "kind": "shopping"}
+		var path := petroleum_road_path(city, trip, driver, driver.position)
+		if fuel < path.get_baked_length() * CAR_FUEL_PER_METRE * 2.0 + CAR_FUEL_RESERVE:
+			continue
+		car.market = market
+		car.mode = "to_market"
+		driver.follow_path(path, 2.15)
+		return true
+	return false
 
 
 func update_car_fuel(city: BasinEconomy, delta: float) -> void:
@@ -694,6 +869,25 @@ func update_car_fuel(city: BasinEconomy, delta: float) -> void:
 				if driver.route_arrived:
 					car.mode = "refueling"
 					car.wait = CAR_REFUEL_SECONDS
+			"to_market":
+				if driver.route_arrived:
+					car.mode = "shopping"
+					car.wait = 8.0
+			"shopping":
+				car.wait -= delta
+				if car.wait <= 0.0:
+					var market: String = car.market
+					var cells := city.freight_route(market, id)
+					if cells.is_empty():
+						car.wait = 2.0
+						continue
+					var trip := {"from": market, "to": id, "cells": cells, "kind": "shopping"}
+					driver.follow_path(petroleum_road_path(city, trip, driver, driver.position, car_journey_pose(car).origin), 2.15)
+					car.mode = "from_market"
+			"from_market":
+				if driver.route_arrived:
+					car.erase("market")
+					resume_car(driver, car)
 			"refueling":
 				car.wait -= delta
 				if car.wait <= 0.0:
@@ -725,6 +919,10 @@ func update_car_fuel(city: BasinEconomy, delta: float) -> void:
 
 func park_grain_truck(city: BasinEconomy) -> void:
 	truck_leg = ""
+	if is_instance_valid(grain_truck):
+		grain_truck.remove_meta("traffic_path")
+		grain_truck.yielding_to = null
+		traffic_yields.erase(grain_truck)
 	pickup_on_road = false
 	departure_gate = false
 	arrival_gate = false
@@ -743,12 +941,19 @@ func park_grain_truck(city: BasinEconomy) -> void:
 		return
 	var at_last_stop := city.grain_stop == home and city.grain_road_stop != BasinEconomy.NO_ROAD
 	var parked := loading_point(city, home, city.grain_road_stop) if at_last_stop else parking_spot(city, last_lots[home])
+	var grain_bay: Vector3 = basin.petroleum_anchor(home, "GrainBay")
+	if grain_bay.is_finite():
+		parked = grain_bay
 	if not parked.is_finite():
-		parked = basin.center(home) + Vector3(0.0, .015, 2.68)
+		if is_instance_valid(grain_truck):
+			grain_truck.hide()
+		return
 	if ensure_grain_truck():
 		grain_truck.note_traffic_block(null, 0.0)
 		grain_truck.position = parked
-		if at_last_stop:
+		if grain_bay.is_finite():
+			grain_truck.rotation.y = basin.building_facing(city, home) + PI * .5
+		elif at_last_stop:
 			grain_truck.rotation.y = loading_facing(city, home, city.grain_road_stop, grain_truck.rotation.y)
 		grain_truck.show()
 		basin.night_lighting.set_vehicle_driving(grain_truck, false)
@@ -774,6 +979,9 @@ func animate_grain_truck(city: BasinEconomy, fraction: float, delta := 0.0) -> v
 	var nominal := float(trip.travel)
 	if truck_leg != key:
 		truck_path = delivery_path(city, trip, grain_truck)
+		grain_truck.set_meta("traffic_path", truck_path)
+		grain_truck.yielding_to = null
+		traffic_yields.erase(grain_truck)
 		truck_leg = key
 		departure_gate = false
 		arrival_gate = false
@@ -793,6 +1001,10 @@ func animate_grain_truck(city: BasinEconomy, fraction: float, delta := 0.0) -> v
 		truck_distance = desired
 		grain_truck.transform = pickup_pose(truck_distance)
 		grain_truck.show()
+	elif is_instance_valid(grain_truck.yielding_to):
+		truck_distance = clear_freight_path(grain_truck, truck_path, truck_distance, delta)
+		blocker = grain_truck.blocked_by
+		truck_blocked = true
 	elif truck_distance < length - .004 and wait_for_driveway(length):
 		truck_blocked = true
 	elif grain_truck.visible or traffic_clear(grain_truck, grain_truck.transform):
@@ -812,7 +1024,9 @@ func animate_grain_truck(city: BasinEconomy, fraction: float, delta := 0.0) -> v
 	else:
 		truck_blocked = true
 		blocker = traffic_blocker(grain_truck, grain_truck.transform, true)
-	grain_truck.note_traffic_block(blocker, delta)
+	if not is_instance_valid(grain_truck.yielding_to):
+		grain_truck.note_traffic_block(blocker, delta)
+	grain_truck.route_distance = truck_distance
 	pickup_on_road = truck_distance < length - .004
 	if not pickup_on_road:
 		departure_gate = false
@@ -829,11 +1043,14 @@ func animate_grain_truck(city: BasinEconomy, fraction: float, delta := 0.0) -> v
 	update_grain_load(amount, corn)
 
 
-func delivery_path(city: BasinEconomy, trip: Dictionary, driver: StreetMotion, lane_spacing := LANE_OFFSET) -> Curve3D:
+func delivery_path(city: BasinEconomy, trip: Dictionary, driver: StreetMotion, lane_spacing := LANE_OFFSET,
+		start_at := Vector3.INF) -> Curve3D:
 	var cells: Array[Vector2i] = trip.cells
 	var lanes := offset_lane(trip_points(cells), lane_spacing)
 	var is_freight := trip.has("kind")
 	var from := freight_dock(city, trip.from, cells[0], trip.kind) if is_freight else loading_point(city, trip.from, cells[0])
+	if start_at.is_finite():
+		from = start_at
 	var to := freight_dock(city, trip.to, cells[-1], trip.kind) if is_freight else loading_point(city, trip.to, cells[-1])
 	if driver == grain_truck:
 		pickup_departure = traffic_cell(street_point(cells[0]))
@@ -899,7 +1116,8 @@ func petroleum_road_path(city: BasinEconomy, trip: Dictionary, driver: StreetMot
 	var from: String = trip.from
 	var to: String = trip.to
 	var kind: String = trip.kind
-	var lane_space := LANE_OFFSET if kind == "car_fuel" else .63
+	var passenger_trip := kind in ["car_fuel", "shopping"]
+	var lane_space := LANE_OFFSET if passenger_trip else .63
 
 	var origin := freight_dock(city, from, cells[0], kind)
 	var terminal := freight_dock(city, to, cells[-1], kind)
@@ -907,6 +1125,11 @@ func petroleum_road_path(city: BasinEconomy, trip: Dictionary, driver: StreetMot
 	var entrance := PackedVector3Array()
 	var back_in := false
 	match kind:
+		"shopping":
+			if city.plots[from].kind == "market":
+				exit = petroleum_waypoints(from, ["MarketBay", "MarketAisle", "MarketAccess"])
+			if city.plots[to].kind == "market":
+				entrance = petroleum_waypoints(to, ["MarketAccess", "MarketAisle", "MarketBay"])
 		"car_fuel":
 			if city.plots[from].kind == "fuel_station":
 				exit = petroleum_waypoints(from, ["CarPump", "CarDeparture", "CarExit"])
@@ -945,12 +1168,12 @@ func petroleum_road_path(city: BasinEconomy, trip: Dictionary, driver: StreetMot
 		lanes[0] = lanes[0].move_toward(lanes[1], minf(1.12, lanes[0].distance_to(lanes[1]) * .23))
 		lanes[-1] = lanes[-1].move_toward(lanes[-2], minf(1.12, lanes[-1].distance_to(lanes[-2]) * .23))
 	# Follow the traffic lane to the driveway mouth before starting the turn.
-	if city.plots[to].kind == "fuel_station" and entry_gate.is_finite():
+	if entrance.size() >= 2 and (city.plots[to].kind == "fuel_station" or kind == "shopping"):
 		var outward := flat_direction(entrance[1], entry_gate)
 		var street := street_point(cells[-1])
 		var along := Vector3(outward.z, 0, -outward.x)
 		lanes.append(street + along * (entry_gate - street).dot(along) - outward * lane_space)
-	if city.plots[from].kind == "fuel_station" and exit_gate.is_finite():
+	if exit.size() >= 2 and (city.plots[from].kind == "fuel_station" or kind == "shopping"):
 		var outward := flat_direction(exit[-2], exit_gate)
 		var street := street_point(cells[0])
 		var along := Vector3(outward.z, 0, -outward.x)
@@ -970,7 +1193,7 @@ func petroleum_road_path(city: BasinEconomy, trip: Dictionary, driver: StreetMot
 				points.append(point)
 	if points.size() == 1:
 		points.append(points[0] + driver.basis.z * .01)
-	var path := street_curve(points, false, .63 if kind == "car_fuel" else .91)
+	var path := street_curve(points, false, .63 if passenger_trip else .91)
 	path.bake_interval = .065
 	if driver.visible and driver.position.distance_squared_to(points[0]) < .02:
 		path.set_point_out(0, driver.basis.z * minf(.72, points[0].distance_to(points[1]) * .35))
@@ -981,7 +1204,7 @@ func petroleum_road_path(city: BasinEconomy, trip: Dictionary, driver: StreetMot
 		path.set_point_out(final, -reverse_heading * straight * .33)
 		path.add_point(reverse_to, reverse_heading * straight * .33)
 		path.set_meta("reverse_length", straight)
-	if to_override.is_finite() and kind == "car_fuel":
+	if to_override.is_finite() and passenger_trip:
 		var home: Array = vehicles.get(to, [])
 		if not home.is_empty():
 			path.set_point_in(path.get_point_count() - 1, -car_journey_pose(home[2]).basis.z * .55)
@@ -1003,6 +1226,8 @@ func freight_dock(city: BasinEconomy, id: String, road: Vector2i, role: String) 
 	if BasinEconomy.Industry.SILOS.has(city.plots[id].kind):
 		front += -1.22 if role == "mine" else 1.22
 	var dock: Vector3 = street + side * (basin.ROAD_HALF_WIDTH + 1.05) + tangent * front
+	if role == "livestock" and city.plots[id].get("valley_ranch", false):
+		dock = street + side * (basin.ROAD_HALF_WIDTH + .42) + tangent * front
 	dock.y = WHEEL_HEIGHT
 	return dock
 
@@ -1036,6 +1261,9 @@ func delivery_pose(path: Curve3D, distance: float, yaw_before: float) -> Transfo
 
 
 func loading_point(city: BasinEconomy, id: String, road: Vector2i) -> Vector3:
+	var grain_bay: Vector3 = basin.petroleum_anchor(id, "GrainBay")
+	if grain_bay.is_finite():
+		return grain_bay
 	var plot: Vector3 = basin.building_position(city, id)
 	var street := street_point(road)
 	var toward := flat_direction(plot, street)
@@ -1087,10 +1315,11 @@ func animate_freight(city: BasinEconomy, fraction: float, delta: float) -> void:
 		if not jobs.has(key) and freight_trucks.has(key):
 			park_fuel_tanker(id, freight_trucks[key])
 	for key: String in freight_trucks.keys():
-		if not jobs.has(key):
+		if not jobs.has(key) or jobs[key].get("queued", false):
 			if key.begins_with("fuel:") and key.get_slice(":", 1) in refinery_garages:
 				continue
 			var entry: Dictionary = freight_trucks[key]
+			clear_livestock_loading(entry)
 			var truck: StreetMotion = entry.driver
 			if key not in ["mine", "oil"] and city.plots.get(key.get_slice(":", 1), {}).get("kind", "") != "workshop":
 				truck.queue_free()
@@ -1101,6 +1330,8 @@ func animate_freight(city: BasinEconomy, fraction: float, delta: float) -> void:
 				entry.leg = ""
 	for key: String in jobs:
 		var trip: Dictionary = jobs[key]
+		if trip.get("queued", false):
+			continue
 		if trip.cells.is_empty():
 			if freight_trucks.has(key):
 				freight_trucks[key].driver.hide()
@@ -1114,16 +1345,22 @@ func animate_freight(city: BasinEconomy, fraction: float, delta: float) -> void:
 				move_fuel_loading(city, trip, truck, fraction, delta)
 			else:
 				move_freight_truck(city, trip, truck, fraction, delta)
+				if trip.kind == "livestock":
+					animate_livestock_load(city, trip, truck, fraction)
 
 
 func create_freight_truck(key: String) -> void:
 	var truck := StreetMotion.new()
 	var mine_route := key == "mine"
 	var oil_route := key == "oil" or key.begins_with("fuel:")
+	var livestock := key.begins_with("livestock:")
 	truck.name = "CityOilTanker" if key == "oil" else ("MineOreTruck" if mine_route else "Delivery_" + key.replace(":", "_"))
 	add_child(truck)
-	var asset := CITY_OIL_TANKER if oil_route else (MINE_TRUCK if mine_route else FACTORY_TRUCK)
-	var model: Node3D = basin.building_asset(truck, asset, Vector3.ZERO, 3.18 if oil_route else (2.88 if mine_route else 2.26))
+	var asset := CITY_OIL_TANKER if oil_route else (MINE_TRUCK if mine_route else (FARM_TRUCK if livestock else FACTORY_TRUCK))
+	var width := 3.18 if oil_route else (2.88 if mine_route else 2.26)
+	if livestock:
+		width *= LIVESTOCK_TRUCK_SCALE
+	var model: Node3D = basin.building_asset(truck, asset, Vector3.ZERO, width)
 	if model == null:
 		truck.queue_free()
 		return
@@ -1148,6 +1385,265 @@ func create_freight_truck(key: String) -> void:
 	truck.hide()
 	freight_trucks[key] = {"driver": truck, "leg": "", "distance": 0.0, "length": 0.0,
 		"rocks": rocks, "load": -1, "ore": ""}
+	if livestock:
+		var cage := SurfaceTool.new()
+		cage.begin(Mesh.PRIMITIVE_TRIANGLES)
+		for x in [-.46, .46]:
+			for z in [-.93, .15]:
+				AnimalPens.add_box(cage, Vector3(.045, .74, .045), Vector3(x, .63, z))
+			for y in [.48, .76, .99]:
+				AnimalPens.add_box(cage, Vector3(.040, .045, 1.12), Vector3(x, y, -.39))
+		for y in [.48, .76, .99]:
+			AnimalPens.add_box(cage, Vector3(.94, .045, .045), Vector3(0, y, .15))
+		var cage_mount := Node3D.new()
+		truck.add_child(cage_mount)
+		cage_mount.scale = Vector3.ONE * LIVESTOCK_TRUCK_SCALE
+		AnimalPens.finish_group(cage_mount, cage, Color("#71807d"))
+		var ramp := Node3D.new()
+		truck.add_child(ramp)
+		ramp.scale = cage_mount.scale
+		var deck := SurfaceTool.new()
+		deck.begin(Mesh.PRIMITIVE_TRIANGLES)
+		for i in 6:
+			AnimalPens.add_box(deck, Vector3(.74, .043, .095),
+				Vector3(0, .065 + i * .032, -1.47 + i * .094))
+		AnimalPens.finish_group(ramp, deck, Color("#535e5b"), false)
+		ramp.hide()
+		freight_trucks[key].ramp = ramp
+
+
+func clear_livestock_loading(truck: Dictionary) -> void:
+	var incoming: Node3D = truck.get("incoming_animal")
+	if is_instance_valid(incoming):
+		incoming.queue_free()
+	truck.erase("incoming_animal")
+	var walking_model: Node3D = truck.get("walking_model")
+	if is_instance_valid(walking_model):
+		walking_model.queue_free()
+	truck.erase("walking_model")
+	var site: Node3D = truck.get("loading_site")
+	if not is_instance_valid(site):
+		return
+	site.remove_meta("herd_loading")
+	var keeper := site.get_meta("animal_keeper") as StreetMotion if site.has_meta("animal_keeper") else null
+	if keeper != null:
+		keeper.field_work = 0.0
+		keeper.field_carry = 0.0
+	var layout := site.get_node_or_null("Enclosure")
+	if layout != null and layout.has_meta("sale_gate"):
+		var gate: Array = layout.get_meta("sale_gate")
+		gate[0].rotation.y = gate[1]
+	truck.erase("loading_site")
+
+
+func animate_livestock_load(city: BasinEconomy, trip: Dictionary, truck: Dictionary, fraction: float) -> void:
+	var driver: StreetMotion = truck.driver
+	truck.ramp.visible = trip.phase in ["pickup", "purchase"] and city.tick >= int(trip.arrival)
+	if trip.phase == "purchase":
+		animate_livestock_purchase(city, trip, truck, fraction)
+		return
+	if trip.phase == "purchase_return":
+		clear_livestock_loading(truck)
+		return
+	if trip.phase == "delivery":
+		clear_livestock_loading(truck)
+		if not truck.has("livestock_cargo"):
+			var cargo := Node3D.new()
+			cargo.position = LIVESTOCK_BED
+			driver.add_child(cargo)
+			cargo.set_meta("herd_spots", [Vector3.ZERO])
+			AnimalPens.build_herd(cargo, trip.species)
+			AnimalPens.update_herd(cargo, {"herd_ages": [BasinEconomy.ANIMAL_GROWTH_TICKS]})
+			truck.livestock_cargo = cargo
+		return
+	if city.tick < int(trip.arrival) or not basin.props.has(trip.home):
+		clear_livestock_loading(truck)
+		return
+	var site: Node3D = basin.props[trip.home][1]
+	var ages := BasinEconomy.herd_ages(city.plots[trip.home])
+	var index := ages.rfind(BasinEconomy.ANIMAL_GROWTH_TICKS)
+	var spots := AnimalPens.herd_positions(site)
+	if index < 0 or index >= spots.size():
+		return
+	var gate_at := Vector3(0, .08, 2.65)
+	var elapsed := maxf(0.0, float(city.tick - int(trip.arrival)) + fraction)
+	var layout := site.get_node_or_null("Enclosure")
+	if layout != null and layout.has_meta("sale_gate"):
+		var gate: Array = layout.get_meta("sale_gate")
+		gate_at = gate[2]
+		var opening := smoothstep(5.0, 6.0, elapsed) * (1.0 - smoothstep(13.6, 15.5, elapsed))
+		gate[0].rotation.y = float(gate[1]) + opening * PI * .5
+	var ramp := site.to_local(driver.to_global(LIVESTOCK_RAMP))
+	var bed := site.to_local(driver.to_global(LIVESTOCK_BED))
+	var spot: Vector3 = spots[index]
+	var heading := flat_direction(spot, gate_at)
+	var approach := spot - heading * .34
+	var outside := ramp - flat_direction(ramp, bed) * .26
+	var position := spot
+	var yaw := .45 + index * 2.4
+	var keeper := site.get_meta("animal_keeper") as StreetMotion if site.has_meta("animal_keeper") else null
+	var chicken: bool = trip.species == "chicken_pen"
+	if keeper != null:
+		var home := Vector3(0, .09, 2.16)
+		var keeper_path := PackedVector3Array([home, approach, approach, gate_at, gate_at, outside,
+			outside, gate_at, home])
+		var keeper_times := PackedFloat32Array([0.0, 2.6, 3.8, 5.0, 6.0, 9.2, 10.7, 13.0, 16.0])
+		place_loading_keeper(keeper, keeper_path, keeper_times, elapsed)
+		keeper.field_work = .8 * smoothstep(2.6, 3.0, elapsed) * (1.0 - smoothstep(3.2, 3.8, elapsed)) if chicken else 0.0
+		keeper.field_carry = smoothstep(3.15, 3.8, elapsed) * (1.0 - smoothstep(9.2, 10.7, elapsed)) if chicken else 0.0
+	if chicken and keeper != null:
+		var grip := site.to_local(keeper.carry_grip_world())
+		position = spot.lerp(grip, smoothstep(3.15, 3.8, elapsed))
+		position = position.lerp(bed, smoothstep(9.2, 10.7, elapsed))
+		yaw = lerp_angle(yaw, keeper.rotation.y, smoothstep(3.15, 3.8, elapsed))
+	else:
+		var animal_path := PackedVector3Array([spot, gate_at, gate_at, ramp, bed])
+		var animal_times := PackedFloat32Array([3.9, 5.75, 6.15, 9.45, 10.7])
+		position = loading_path_at(animal_path, animal_times, elapsed)
+		var tangent := flat_direction(loading_path_at(animal_path, animal_times, elapsed - .16),
+			loading_path_at(animal_path, animal_times, elapsed + .16))
+		if not tangent.is_zero_approx():
+			yaw = atan2(tangent.x, tangent.z)
+		else:
+			yaw = float(truck.get("animal_yaw", yaw))
+	var cargo_yaw := atan2(flat_direction(ramp, bed).x, flat_direction(ramp, bed).z)
+	yaw = lerp_angle(yaw, cargo_yaw, smoothstep(9.2, 10.7, elapsed))
+	truck.animal_yaw = yaw
+	var pose := Transform3D(Basis(Vector3.UP, yaw), position)
+	var use_walking_model := false
+	if not chicken and elapsed >= 3.9:
+		var walking_model: Node3D = truck.get("walking_model")
+		if not is_instance_valid(walking_model):
+			var species: Array = AnimalPens.PENS[trip.species]
+			walking_model = basin.building_asset(site, "res://game/models/animals/%s.fbx" % species[0],
+				position, float(species[4]))
+			truck.walking_model = walking_model
+			if walking_model != null:
+				for player: AnimationPlayer in walking_model.find_children("*", "AnimationPlayer", true, false):
+					for clip: String in player.get_animation_list():
+						if clip.to_lower().get_slice("|", 1) == "walk":
+							player.get_animation(clip).loop_mode = Animation.LOOP_LINEAR
+							player.play(clip)
+							truck.walking_player = player
+							break
+		if is_instance_valid(walking_model):
+			var stride := walking_model.position.distance_to(position)
+			walking_model.position = position
+			# The imported quadruped rigs face local +Z.
+			walking_model.rotation.y = yaw
+			var player: AnimationPlayer = truck.get("walking_player")
+			if is_instance_valid(player):
+				player.speed_scale = 0.0 if elapsed >= 10.7 or (elapsed >= 5.75 and elapsed <= 6.15) else .8
+			else:
+				animate_quadruped_steps(walking_model, stride)
+			use_walking_model = true
+	site.set_meta("herd_loading", {"index": index, "pose": pose, "use_walking_model": use_walking_model})
+	truck.loading_site = site
+
+
+func animate_livestock_purchase(city: BasinEconomy, trip: Dictionary, truck: Dictionary, fraction: float) -> void:
+	var driver: StreetMotion = truck.driver
+	var bed := LIVESTOCK_BED
+	if not is_instance_valid(truck.get("incoming_animal")):
+		var animal: Node3D
+		if trip.species == "chicken_pen":
+			animal = AnimalPens.add_chicken(driver, bed, 0, false)
+		else:
+			var species: Array = AnimalPens.PENS[trip.species]
+			animal = basin.building_asset(driver, "res://game/models/animals/%s.fbx" % species[0], bed, float(species[4]))
+		if animal == null:
+			return
+		animal.rotation.y = PI
+		truck.incoming_animal = animal
+	if city.tick < int(trip.arrival) or not basin.props.has(trip.home):
+		return
+	var site: Node3D = basin.props[trip.home][1]
+	var animal: Node3D = truck.incoming_animal
+	var slots := AnimalPens.herd_positions(site)
+	var count := BasinEconomy.herd_ages(city.plots[trip.home]).size()
+	if count >= slots.size():
+		return
+	var keeper := site.get_meta("animal_keeper") as StreetMotion if site.has_meta("animal_keeper") else null
+	var layout := site.get_node_or_null("Enclosure")
+	var gate_at := Vector3(0, .08, 2.65)
+	var elapsed := maxf(0.0, float(city.tick - int(trip.arrival)) + fraction)
+	if layout != null and layout.has_meta("sale_gate"):
+		var gate: Array = layout.get_meta("sale_gate")
+		gate_at = gate[2]
+		var opening := smoothstep(1.5, 2.7, elapsed) * (1.0 - smoothstep(8.0, 10.3, elapsed))
+		gate[0].rotation.y = float(gate[1]) + opening * PI * .5
+	var start := site.to_local(driver.to_global(bed))
+	var ramp := site.to_local(driver.to_global(LIVESTOCK_RAMP))
+	var end: Vector3 = slots[count]
+	var points := PackedVector3Array([start, ramp, gate_at, end])
+	var times := PackedFloat32Array([2.8, 4.0, 6.0, 8.0])
+	var at := loading_path_at(points, times, elapsed)
+	var heading := flat_direction(loading_path_at(points, times, elapsed - .12),
+		loading_path_at(points, times, elapsed + .12))
+	if animal.get_parent() != site:
+		animal.reparent(site, true)
+	var stride := animal.position.distance_to(at)
+	animal.position = at
+	if not heading.is_zero_approx():
+		animal.rotation.y = lerp_angle(animal.rotation.y, atan2(heading.x, heading.z), .24)
+	if animal.has_meta("feet"):
+		var distance := float(animal.get_meta("purchase_stride", 0.0)) + stride
+		animal.set_meta("purchase_stride", distance)
+		var feet: Array = animal.get_meta("feet")
+		for i in feet.size():
+			feet[i].rotation.x = sin(distance * TAU / .16 + PI * i) * minf(.52, stride * 24.0)
+	else:
+		animate_quadruped_steps(animal, stride)
+	if keeper != null:
+		var home := Vector3(0, .09, 2.16)
+		var outside := ramp.lerp(gate_at, .18)
+		var keeper_path := PackedVector3Array([home, gate_at, gate_at, outside, gate_at, home])
+		var keeper_times := PackedFloat32Array([0.0, 1.7, 2.6, 4.0, 5.5, 9.2])
+		place_loading_keeper(keeper, keeper_path, keeper_times, elapsed)
+	site.set_meta("herd_loading", {})
+	truck.loading_site = site
+
+
+func loading_path_at(points: PackedVector3Array, times: PackedFloat32Array, elapsed: float) -> Vector3:
+	for i in range(1, times.size()):
+		if elapsed <= times[i]:
+			return points[i - 1].lerp(points[i], smoothstep(times[i - 1], times[i], elapsed))
+	return points[-1]
+
+
+func place_loading_keeper(keeper: StreetMotion, points: PackedVector3Array, times: PackedFloat32Array, elapsed: float) -> void:
+	var at := loading_path_at(points, times, elapsed)
+	var heading := flat_direction(loading_path_at(points, times, elapsed - .12),
+		loading_path_at(points, times, elapsed + .12))
+	keeper.position = at
+	keeper.position.y = .09
+	if not heading.is_zero_approx():
+		keeper.rotation.y = lerp_angle(keeper.rotation.y, atan2(heading.x, heading.z), .24)
+
+
+func animate_quadruped_steps(model: Node3D, stride: float) -> void:
+	if not model.has_meta("walk_rig"):
+		var rigs := model.find_children("*", "Skeleton3D", true, false)
+		if rigs.is_empty():
+			return
+		var rig := rigs[0] as Skeleton3D
+		var joints: Array = []
+		for name_value: String in ["FrontUpLeg.L", "FrontUpLeg.R", "BackUpLeg.L", "BackUpLeg.R"]:
+			var bone := rig.find_bone(name_value)
+			if bone < 0:
+				continue
+			var relative := (model.global_transform.affine_inverse() * rig.global_transform
+				* rig.get_bone_global_rest(bone)).basis.orthonormalized()
+			var axis := (relative.inverse() * Vector3.RIGHT).normalized()
+			joints.append([bone, rig.get_bone_pose_rotation(bone), axis, 1.0 if joints.size() in [0, 3] else -1.0])
+		model.set_meta("walk_rig", [rig, joints])
+	var setup: Array = model.get_meta("walk_rig")
+	var skeleton: Skeleton3D = setup[0]
+	var distance := float(model.get_meta("walk_distance", 0.0)) + stride
+	model.set_meta("walk_distance", distance)
+	for joint: Array in setup[1]:
+		var angle := sin(distance * TAU / .72) * float(joint[3]) * minf(.30, stride * 22.0)
+		skeleton.set_bone_pose_rotation(int(joint[0]), joint[1] * Quaternion(joint[2], angle))
 
 
 func park_fuel_tanker(id: String, truck: Dictionary) -> void:
@@ -1204,8 +1700,14 @@ func move_freight_truck(city: BasinEconomy, trip: Dictionary, truck: Dictionary,
 		if trip.kind in ["fuel", "oil"]:
 			route = petroleum_road_path(city, trip, driver)
 		else:
-			route = delivery_path(city, trip, driver, .63)
+			var start_at := Vector3.INF
+			if trip.kind == "livestock" and trip.phase in ["delivery", "purchase_return"] and (
+					truck.get("livestock_phase", "") in ["pickup", "purchase"]) and driver.visible:
+				start_at = driver.position
+			route = delivery_path(city, trip, driver, .63, start_at)
 		start_freight_route(truck, route, key, time, maxf(nominal, int(trip.arrival) - int(trip.depart)))
+		if trip.kind == "livestock":
+			truck.livestock_phase = trip.phase
 	advance_freight(truck, time, nominal, delta)
 	if trip.kind == "mine":
 		update_mine_truck_load(truck, trip.ore, int(trip.cargo.get(trip.ore, 0)))
@@ -1219,6 +1721,10 @@ func start_freight_route(truck: Dictionary, route: Curve3D, key: String, time: f
 	truck.reverse_at = freight_reverse_start(route)
 	truck.leg = key
 	truck.distance = 0.0 if keep_pose else float(truck.length) * pickup_progress(time / travel_time)
+	driver.route_distance = truck.distance
+	driver.set_meta("traffic_path", route)
+	driver.yielding_to = null
+	traffic_yields.erase(driver)
 	if keep_pose:
 		driver.set_process(true)
 		return
@@ -1233,6 +1739,10 @@ func advance_freight(truck: Dictionary, time: float, nominal: float, delta: floa
 	var length := float(truck.length)
 	var target := length * pickup_progress(time / nominal)
 	var blocker: StreetMotion
+	if is_instance_valid(driver.yielding_to):
+		truck.distance = clear_freight_path(driver, curve, truck.distance, delta)
+		driver.route_distance = truck.distance
+		return
 	if driver.visible or traffic_clear(driver, driver.transform):
 		if not driver.visible:
 			driver.initialized = false

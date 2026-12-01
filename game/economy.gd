@@ -5,26 +5,48 @@ const Extraction = preload("res://game/extraction_state.gd")
 const Industry = preload("res://game/industry.gd")
 const FactorySupply = preload("res://game/factory_supply.gd")
 const TYPES := {
+	"apple": [140, 0, 22], "orange": [140, 0, 22],
+	"cucumber": [100, 0, 18],
+	"fire_station": [390, 8, 34],
 	"tunnel": [350, 5, 34], "pumpjack": [300, 12, 24], "tank": [120, 2, 15],
 	"refinery": [440, 35, 40], "fuel_station": [240, 4, 24], "drill": [320, 18, 35],
 	"solar": [370, 0, 28], "diesel_generator": [260, 0, 25], "wind_turbine": [320, 0, 28],
 	"battery": [240, 0, 24], "house": [150, 5, 22],
 	"market": [180, 5, 26], "road": [25, 0, 0], "school": [280, 8, 30], "hospital": [410, 14, 38], "apartments": [330, 10, 36], "park": [85, 2, 12], "intake": [220, 12, 30], "water_tank": [140, 2, 18],
-	"field": [100, 0, 18], "cornfield": [120, 0, 20], "grain_silo": [180, 3, 22], "workshop": [200, 8, 27],
+	"field": [100, 0, 18], "cornfield": [120, 0, 20],
+	"potato": [100, 0, 18], "tomato": [100, 0, 18], "carrot": [100, 0, 18],
+	"cabbage": [100, 0, 18], "sunflower": [100, 0, 18], "grain_silo": [180, 3, 22], "workshop": [200, 8, 27],
 	"mine_site": [0, 10, 0], "oilfield_site": [0, 12, 0],
+	"cow_pen": [280, 0, 26], "sheep_pen": [220, 0, 22], "horse_pen": [300, 0, 28],
+	"llama_pen": [250, 0, 24], "zebra_pen": [300, 0, 28], "chicken_pen": [160, 0, 18],
 	"silo_iron": [140, 0, 19], "silo_copper": [140, 0, 19], "silo_gold": [140, 0, 19], "silo_coal": [140, 0, 19],
 }
-const FREE_BUILDINGS := ["road", "house", "apartments", "school", "hospital", "market",
+const FREE_BUILDINGS := ["road", "house", "apartments", "school", "hospital", "market", "fire_station",
 	"park", "tank", "refinery", "fuel_station", "solar", "diesel_generator", "wind_turbine", "battery", "workshop",
 	"silo_iron", "silo_copper", "silo_gold", "silo_coal"]
-const CROP_KINDS := ["field", "cornfield"]
+const CROP_KINDS := ["field", "cornfield", "potato", "tomato", "carrot", "cabbage", "sunflower", "cucumber", "apple", "orange"]
+const CROP_YIELDS := {"field": 12, "cornfield": 16, "potato": 16, "tomato": 14, "carrot": 14, "cabbage": 12, "sunflower": 13, "cucumber": 14, "apple": 14, "orange": 14}
 const FARM_BED_GRID := Vector2i(3, 2)
 const FARM_BED_COUNT := FARM_BED_GRID.x * FARM_BED_GRID.y
 const SEED_BED_SECONDS := 3
 const HARVEST_BED_SECONDS := 6
-const FARM_BUILDINGS := ["intake", "water_tank", "field", "cornfield", "grain_silo"]
+const ANIMAL_PENS := ["cow_pen", "sheep_pen", "horse_pen", "llama_pen", "zebra_pen", "chicken_pen"]
+const HERD_LIMIT := 8
+const VALLEY_RANCH_FRONT := 5.25
+const PEN_ROOM := {"cow_pen": 1.8, "sheep_pen": 1.35, "horse_pen": 1.9, "llama_pen": 1.5,
+	"zebra_pen": 1.75, "chicken_pen": .85}
+const ANIMAL_GROWTH_TICKS := 180
+const ANIMAL_JOBS := {
+	"cow_pen": {"label": "حلب", "product": "milk", "name": "حليب", "amount": 4, "seconds": 8},
+	"sheep_pen": {"label": "جزّ الصوف", "product": "wool", "name": "صوف", "amount": 3, "seconds": 9},
+	"horse_pen": {"label": "تمشيط الخيل", "product": "", "name": "", "amount": 0, "seconds": 7},
+	"llama_pen": {"label": "جزّ اللاما", "product": "llama_fiber", "name": "وبر اللاما", "amount": 3, "seconds": 9},
+	"zebra_pen": {"label": "تقديم العلف", "product": "", "name": "", "amount": 0, "seconds": 7},
+	"chicken_pen": {"label": "جمع البيض", "product": "eggs", "name": "بيض", "amount": 5, "seconds": 7},
+}
+const FARM_BUILDINGS := ["intake", "water_tank", "grain_silo"] + CROP_KINDS + ANIMAL_PENS
 const ANCHORED_BUILDINGS := ["hub", "road", "tunnel", "pumpjack", "drill", "intake", "water_tank",
-	"field", "cornfield", "grain_silo", "tank", "refinery", "mine_site", "oilfield_site"]
+	"grain_silo", "tank", "refinery", "mine_site", "oilfield_site"] + CROP_KINDS
 const MANUAL_PLACEMENT_LIMIT := 8.5
 const WATER_TANK_CAPACITY := 160
 const IRRIGATION_PIPE_PRICE := 15
@@ -107,7 +129,7 @@ static func index_sites() -> Dictionary:
 
 
 var stock := {"cash": 1400, "oil": 0, "fuel": 30, "ore": 0, "crop": 0, "crop_residue": 0,
-	"water": 0, "fertilizer": 0, "goods": 0}
+	"water": 0, "fertilizer": 0, "goods": 0, "milk": 0, "wool": 0, "llama_fiber": 0, "eggs": 0}
 var plots: Dictionary = {}
 var extraction := Extraction.new()
 var industry := FactorySupply.new()
@@ -154,6 +176,9 @@ var street_revision := 0
 var connected_revision := -1
 var connected_legacy := false
 var connected_roads: Dictionary = {}
+var road_access_cache: Dictionary = {}
+var road_access_revision := -1
+var road_access_legacy := false
 var supply_streets: Dictionary = {}
 var grain_street_revision := -1
 var grain_streets: Dictionary = {}
@@ -436,7 +461,7 @@ static func allowed_buildings(id: String, farming := false) -> Array:
 	if extraction_site(id):
 		return [] if farming else ["road", "pumpjack", "drill"]
 	if farming:
-		return FARM_BUILDINGS if riverside(id) else ["water_tank", "field", "cornfield", "grain_silo"]
+		return FARM_BUILDINGS if riverside(id) else ["water_tank", "grain_silo"] + CROP_KINDS + ANIMAL_PENS
 	return FREE_BUILDINGS
 
 
@@ -498,6 +523,7 @@ static func valid_manual_offset(offset: Vector2) -> bool:
 
 
 func build(id: String, kind: String, quarter_turns := 0, placement_offset := Vector2.INF, variant := -1) -> String:
+	road_access_cache.erase(id)
 	if placement_offset != Vector2.INF and (not supports_manual_offset(kind) or not valid_manual_offset(placement_offset)):
 		return "اختَر موقعًا داخل حدود الأرض."
 	var problem := build_problem(id, kind, placement_offset)
@@ -512,6 +538,9 @@ func build(id: String, kind: String, quarter_turns := 0, placement_offset := Vec
 		p.model_variant = variant
 	p.kind = kind
 	p.work = TYPES[kind][2]
+	if kind in ANIMAL_PENS:
+		p.pen_pieces = []
+		p.herd_ages = []
 	if kind == "road":
 		street_revision += 1
 		wire_power_tick = -1
@@ -519,6 +548,61 @@ func build(id: String, kind: String, quarter_turns := 0, placement_offset := Vec
 	if kind == "battery":
 		p.stored_energy = 0
 	return "تم تعبيد الطريق." if kind == "road" else "انطلق طاقم البناء."
+
+
+func build_livestock_complex(anchor: String) -> String:
+	var origin: Vector2i = SITES[int(anchor)]
+	var sections: Array[String] = []
+	for axis: Vector2i in [Vector2i.RIGHT, Vector2i.DOWN]:
+		var row := Vector2i(-axis.y, axis.x)
+		for side: int in [1, -1]:
+			var candidate: Array[String] = []
+			for index in ANIMAL_PENS.size():
+				var cell := origin + axis * (index % 3) + row * side * floori(index / 3.0)
+				var id: String = SITE_INDEX.get(cell, "")
+				if id == "" or build_problem(id, ANIMAL_PENS[index]) != "":
+					break
+				candidate.append(id)
+			if candidate.size() == ANIMAL_PENS.size():
+				sections = candidate
+				break
+		if not sections.is_empty():
+			break
+	if sections.is_empty():
+		return "اختَر زاوية ست قطع فارغة تملكها ومتّصلة بالطريق."
+	var cost := 0
+	for kind: String in ANIMAL_PENS:
+		cost += int(TYPES[kind][0])
+	if stock.cash < cost:
+		return "المجمّع يكلف $%d." % cost
+	var streets := connected_road_cells()
+	for index in sections.size():
+		var id := sections[index]
+		var cell: Vector2i = SITES[int(id)]
+		var street: Vector2i = access_streets(id, streets)[0]
+		var toward := street - cell
+		var turns := roundi(atan2(float(toward.x), float(toward.y)) / (PI * .5))
+		build(id, ANIMAL_PENS[index], turns)
+		plots[id].pen_pieces = full_pen_pieces()
+	return "بدأ بناء مجمّع المواشي بستة أقسام قابلة للتعديل."
+
+
+static func full_pen_pieces(edge := 3.0) -> Array:
+	return [
+		["fence", -edge, -edge, edge, -edge], ["fence", edge, -edge, edge, edge],
+		["fence", edge, edge, .75, edge], ["gate", .75, edge, -.75, edge],
+		["fence", -.75, edge, -edge, edge], ["fence", -edge, edge, -edge, -edge],
+		["shelter", -1.75, -1.5, -1.75, -1.5],
+	]
+
+
+static func valley_ranch_pieces() -> Array:
+	var pieces := full_pen_pieces(3.5)
+	for piece: Array in pieces:
+		for axis: int in [2, 4]:
+			if piece[axis] == 3.5:
+				piece[axis] = VALLEY_RANCH_FRONT
+	return pieces
 
 
 func construction_supplies(kind: String) -> Dictionary:
@@ -984,7 +1068,7 @@ func designate(ids: Array[String], zone: String) -> String:
 		plot.hold = false
 		if zone == "housing" and plot.kind in ["house", "market"] or zone == "industrial" and plot.kind == "workshop":
 			plot.automatic = true
-		elif zone == "agricultural" and plot.kind in ["field", "cornfield"] and not plot.get("automatic", false):
+		elif zone == "agricultural" and plot.kind in CROP_KINDS and not plot.get("automatic", false):
 			plot.automatic = true
 			plot.planted = int(plot.get("growth", 0)) > 0
 		count += 1
@@ -996,6 +1080,7 @@ func designate(ids: Array[String], zone: String) -> String:
 
 
 func demolish(id: String) -> String:
+	road_access_cache.erase(id)
 	var plot: Dictionary = plots[id]
 	if plot.kind == "hub":
 		return "مستودع الإمداد يبقى بالمدينة."
@@ -1052,7 +1137,7 @@ func can_plant(id: String) -> bool:
 
 func plant(id: String, crop: String) -> String:
 	var plot: Dictionary = plots[id]
-	if crop not in ["field", "cornfield"] or plot.kind not in ["field", "cornfield"] or not active(id):
+	if crop not in CROP_KINDS or plot.kind not in CROP_KINDS or not active(id):
 		return "انتظر تجهيز الحقل."
 	if waiting_grain.has(id):
 		return "انتظر الشاحنة حتى تفرّغ الحقل."
@@ -1194,7 +1279,15 @@ func connected_road_cells() -> Dictionary:
 
 
 func road_access(id: String, connected: Dictionary) -> bool:
-	return not access_streets(id, connected).is_empty()
+	if road_access_revision != street_revision or road_access_legacy != legacy_starter_road:
+		road_access_cache.clear()
+		road_access_revision = street_revision
+		road_access_legacy = legacy_starter_road
+	if road_access_cache.has(id):
+		return road_access_cache[id]
+	var ok := not access_streets(id, connected).is_empty()
+	road_access_cache[id] = ok
+	return ok
 
 
 func has_road_access(id: String, proposed_offset := Vector2.INF) -> bool:
@@ -1416,7 +1509,7 @@ func develop_zones(site_ids: Array) -> void:
 		in_progress += int(p.work > 0 and p.get("automatic", false) and has_road_access(id))
 		houses += int(p.kind in ["house", "apartments"] and p.work == 0)
 		factories += int(p.kind == "workshop" and p.work == 0)
-		farms += int(p.kind in ["field", "cornfield"] and p.work == 0)
+		farms += int(p.kind in CROP_KINDS and p.work == 0)
 		services += int(p.kind in ["school", "hospital", "market", "park"] and p.work == 0 and not p.get("paused", false))
 		has_tunnel = has_tunnel or p.kind == "tunnel"
 		has_market = has_market or p.kind == "market"
@@ -1468,9 +1561,127 @@ func offline_step() -> Callable:
 # At matching simulation phases an identical economy repeats deterministically.
 # Only mature-house counters and cash above every automatic purchase threshold
 # can drift without affecting decisions. All other saved state must match.
+func extrapolate_solar_cycles(remaining: int, checkpoints: Dictionary) -> int:
+	if remaining < SOLAR_CYCLE_TICKS * 2:
+		return 0
+	var active_count := 0
+	var levels_sum := 0
+	var herd_total := 0
+	var reserves := {}
+	var incomes := {}
+	var tanks := {}
+	for id: String in plots:
+		var plot: Dictionary = plots[id]
+		if plot.get("zone", "") != "" and plot.kind == "":
+			checkpoints.erase("_cycle_sample")
+			return 0
+		if plot.kind == "" or plot.kind == "road":
+			continue
+		if int(plot.get("work", 0)) > 0 or plot.has("seed_bed_seconds"):
+			checkpoints.erase("_cycle_sample")
+			return 0
+		active_count += 1
+		if plot.kind == "house":
+			var lvl := int(plot.get("level", 0))
+			levels_sum += lvl
+			incomes[id] = int(plot.get("income_cycles", 0))
+		elif plot.kind in ["pumpjack", "drill"]:
+			reserves[id] = int(plot.get("reserve", 0))
+		elif plot.kind == "tank":
+			tanks[id] = int(plot.get("stored", 0))
+		elif plot.kind in ANIMAL_PENS:
+			var ages := herd_ages(plot)
+			herd_total += ages.size()
+			for age: int in ages:
+				if age < ANIMAL_GROWTH_TICKS:
+					checkpoints.erase("_cycle_sample")
+					return 0
+	var sig := [active_count, levels_sum, herd_total]
+	var cur := {
+		"tick": tick, "sig": sig, "stock": stock.duplicate(),
+		"reserves": reserves, "incomes": incomes, "tanks": tanks,
+	}
+	var prev: Dictionary = checkpoints.get("_cycle_sample", {})
+	checkpoints["_cycle_sample"] = cur
+	if prev.is_empty() or prev.sig != sig or tick - int(prev.tick) != SOLAR_CYCLE_TICKS:
+		return 0
+	var cycles := floori((remaining - SOLAR_CYCLE_TICKS) / float(SOLAR_CYCLE_TICKS))
+	if cycles < 2:
+		return 0
+	var prev_stock: Dictionary = prev.stock
+	for k: String in stock:
+		var delta := int(stock[k]) - int(prev_stock.get(k, 0))
+		if delta < 0:
+			cycles = mini(cycles, floori(float(int(stock[k])) / float(-delta)))
+		elif delta > 0 and k == "ore":
+			cycles = mini(cycles, floori(float(maxi(0, 500 - int(stock[k]))) / float(delta)))
+	for id: String in reserves:
+		var d_res := int(reserves[id]) - int(prev.reserves.get(id, 0))
+		if d_res < 0:
+			cycles = mini(cycles, floori(float(int(reserves[id])) / float(-d_res)))
+	for id: String in tanks:
+		var d_tank := int(tanks[id]) - int(prev.tanks.get(id, 0))
+		if d_tank < 0:
+			cycles = mini(cycles, floori(float(int(tanks[id])) / float(-d_tank)))
+		elif d_tank > 0:
+			var cap := source_capacity(id)
+			cycles = mini(cycles, floori(float(maxi(0, cap - int(tanks[id]))) / float(d_tank)))
+	for id: String in incomes:
+		var plot: Dictionary = plots[id]
+		var lvl := int(plot.get("level", 0))
+		if lvl < 3:
+			var d_inc := int(incomes[id]) - int(prev.incomes.get(id, 0))
+			if d_inc > 0:
+				var next_lvl_cycles := (lvl + 1) * 3 - int(incomes[id])
+				cycles = mini(cycles, maxi(0, floori(float(next_lvl_cycles - 1) / float(d_inc))))
+	if cycles < 2:
+		return 0
+	var skipped := cycles * SOLAR_CYCLE_TICKS
+	for k: String in stock:
+		var delta := int(stock[k]) - int(prev_stock.get(k, 0))
+		if delta != 0:
+			stock[k] = maxi(0, int(stock[k]) + delta * cycles)
+	if int(stock.ore) > 500:
+		stock.ore = 500
+	for id: String in reserves:
+		var d_res := int(reserves[id]) - int(prev.reserves.get(id, 0))
+		if d_res != 0:
+			plots[id].reserve = maxi(0, int(reserves[id]) + d_res * cycles)
+	for id: String in tanks:
+		var d_tank := int(tanks[id]) - int(prev.tanks.get(id, 0))
+		if d_tank != 0:
+			plots[id].stored = clampi(int(tanks[id]) + d_tank * cycles, 0, source_capacity(id))
+	for id: String in incomes:
+		var d_inc := int(incomes[id]) - int(prev.incomes.get(id, 0))
+		if d_inc != 0:
+			plots[id].income_cycles = int(incomes[id]) + d_inc * cycles
+			plots[id].level = mini(3, floori(float(plots[id].income_cycles) / 3.0))
+	if grain_retry_tick > tick:
+		grain_retry_tick += skipped
+	if industry.fuel_retry_tick > tick:
+		industry.fuel_retry_tick += skipped
+	if industry.mine_retry_tick > tick:
+		industry.mine_retry_tick += skipped
+	if industry.oil_retry_tick > tick:
+		industry.oil_retry_tick += skipped
+	for site: String in industry.factory_retry_tick:
+		if int(industry.factory_retry_tick[site]) > tick:
+			industry.factory_retry_tick[site] += skipped
+	tick += skipped
+	checkpoints.erase("_cycle_sample")
+	return skipped
+
+
 func skip_repeated_days(remaining: int, checkpoints: Dictionary) -> int:
 	if remaining <= SOLAR_CYCLE_TICKS or not grain_trip.is_empty() or not industry.jobs.is_empty():
 		return 0
+	var fast := extrapolate_solar_cycles(remaining, checkpoints)
+	if fast > 0:
+		return fast
+	for id: String in plots:
+		var plot: Dictionary = plots[id]
+		if plot.kind in ANIMAL_PENS and herd_ages(plot).size() < herd_capacity(plot):
+			return 0
 	var state := snapshot(0, true)
 	state.erase("tick")
 	var cash := int(stock.cash)
@@ -1481,6 +1692,8 @@ func skip_repeated_days(remaining: int, checkpoints: Dictionary) -> int:
 	var tank_count := 0
 	for id: String in state.plots:
 		var plot: Dictionary = state.plots[id]
+		if plot.kind in ANIMAL_PENS and herd_ages(plot).size() < herd_capacity(plot):
+			return 0
 		if plot.kind == "house" and int(plot.get("level", 0)) == 3 and int(plot.get("income_cycles", 0)) >= 9:
 			incomes[id] = int(plot.income_cycles)
 			plot.income_cycles = 9
@@ -1589,6 +1802,176 @@ func distribute_power(buildings: Array[String], advance_storage: bool) -> void:
 			stock.fuel -= generators_used
 
 
+func start_animal_job(id: String) -> String:
+	var pen: Dictionary = plots.get(id, {})
+	var recipe: Dictionary = ANIMAL_JOBS.get(pen.get("kind", ""), {})
+	if recipe.is_empty() or not operating(id):
+		return "جهّز الحظيرة والطريق أولًا."
+	if industry.jobs.has("livestock:" + id):
+		return "الراعي مشغول بتسليم الحيوان."
+	if herd_ages(pen).count(ANIMAL_GROWTH_TICKS) == 0:
+		return "تحتاج حيوان بالغ قبل بدء الإنتاج."
+	if pen.has("pen_pieces") and pen_boundary(pen).is_empty():
+		return "كمّل السياج بسياج مغلق وبوابة ومأوى."
+	if int(pen.get("animal_work", 0)) > 0:
+		return "الراعي مشغول بهالعمل."
+	pen.animal_work = recipe.seconds
+	pen.animal_work_tick = tick
+	pen.erase("animal_job_done")
+	return "الراعي بدأ العمل."
+
+
+static func herd_ages(pen: Dictionary) -> Array:
+	return pen.get("herd_ages", [ANIMAL_GROWTH_TICKS, ANIMAL_GROWTH_TICKS])
+
+
+static func herd_capacity(pen: Dictionary) -> int:
+	if not pen.has("pen_pieces"):
+		return HERD_LIMIT
+	if not pen.has("herd_capacity"):
+		pen.herd_capacity = pen_slots(pen).size()
+	return int(pen.herd_capacity)
+
+
+static func pen_slots(pen: Dictionary) -> Array[Vector3]:
+	var slots: Array[Vector3] = []
+	var boundary := pen_boundary(pen)
+	if boundary.is_empty():
+		return slots
+	var spacing: float = PEN_ROOM.get(pen.kind, 1.5)
+	var clearance := .29 if pen.kind == "chicken_pen" else .65
+	var bounds := Rect2(boundary[0], Vector2.ZERO)
+	for point: Vector2 in boundary:
+		bounds = bounds.expand(point)
+	for z in range(ceili(bounds.position.y * 2), floori(bounds.end.y * 2) + 1):
+		for x in range(ceili(bounds.position.x * 2), floori(bounds.end.x * 2) + 1):
+			var point := Vector2(x, z) * .5
+			if not Geometry2D.is_point_in_polygon(point, boundary):
+				continue
+			var clear := true
+			for piece: Array in pen.pen_pieces:
+				var a := Vector2(piece[1], piece[2])
+				var b := Vector2(piece[3], piece[4])
+				if (piece[0] == "shelter" and point.distance_to(a) < 1.2) or (
+						a != b and point.distance_to(Geometry2D.get_closest_point_to_segment(point, a, b)) < clearance):
+					clear = false
+					break
+			if not clear:
+				continue
+			for slot: Vector3 in slots:
+				if point.distance_squared_to(Vector2(slot.x, slot.z)) < spacing * spacing:
+					clear = false
+					break
+			if clear:
+				slots.append(Vector3(point.x, .08, point.y))
+	return slots
+
+
+static func pen_boundary(pen: Dictionary) -> PackedVector2Array:
+	var links := {}
+	var gate_count := 0
+	var shelters := PackedVector2Array()
+	for piece: Array in pen.get("pen_pieces", []):
+		var start := Vector2(piece[1], piece[2])
+		if piece[0] == "shelter":
+			shelters.append(start)
+			continue
+		var end := Vector2(piece[3], piece[4])
+		links.get_or_add(start, []).append(end)
+		links.get_or_add(end, []).append(start)
+		gate_count += int(piece[0] == "gate")
+	if links.size() < 3 or gate_count == 0 or shelters.is_empty():
+		return PackedVector2Array()
+	for neighbors: Array in links.values():
+		if neighbors.size() != 2 or neighbors[0] == neighbors[1]:
+			return PackedVector2Array()
+	var first: Vector2 = links.keys()[0]
+	var point := first
+	var previous := Vector2.INF
+	var boundary := PackedVector2Array()
+	for i in links.size():
+		boundary.append(point)
+		var neighbors: Array = links[point]
+		var next: Vector2 = neighbors[1] if neighbors[0] == previous else neighbors[0]
+		previous = point
+		point = next
+		if point == first and i != links.size() - 1:
+			return PackedVector2Array()
+	if point != first or Geometry2D.triangulate_polygon(boundary).is_empty():
+		return PackedVector2Array()
+	for shelter: Vector2 in shelters:
+		if not Geometry2D.is_point_in_polygon(shelter, boundary):
+			return PackedVector2Array()
+	return boundary
+
+
+
+func edit_pen_piece(id: String, tool: String, start: Vector2, end: Vector2) -> String:
+	var pen: Dictionary = plots[id]
+	var pieces: Array = pen.get("pen_pieces", []).duplicate()
+	if tool == "erase":
+		var nearest := -1
+		var distance := .55
+		for i in pieces.size():
+			var piece: Array = pieces[i]
+			var a := Vector2(piece[1], piece[2])
+			var b := Vector2(piece[3], piece[4])
+			var target := a if a == b else Geometry2D.get_closest_point_to_segment(start, a, b)
+			if target.distance_to(start) < distance:
+				nearest = i
+				distance = target.distance_to(start)
+		if nearest < 0:
+			return "ماكو قطعة قريبة حتى تنشال."
+		pieces.remove_at(nearest)
+	else:
+		if pieces.size() >= 32:
+			return "وصلت حد القطع بهالحظيرة."
+		var item := [tool, start.x, start.y, end.x, end.y]
+		if item in pieces or [tool, end.x, end.y, start.x, start.y] in pieces:
+			return "هاي القطعة موجودة."
+		pieces.append(item)
+	var previous: Array = pen.get("pen_pieces", [])
+	var had_layout := pen.has("pen_pieces")
+	pen.pen_pieces = pieces
+	pen.erase("herd_capacity")
+	if not pen_boundary(pen).is_empty() and herd_capacity(pen) < herd_ages(pen).size():
+		if had_layout:
+			pen.pen_pieces = previous
+		else:
+			pen.erase("pen_pieces")
+		pen.erase("herd_capacity")
+		return "المساحة ما تكفي للحيوانات الموجودة. وسّع السياج."
+	return "تعدّل تصميم الحظيرة."
+
+
+func advance_herd(pen: Dictionary) -> void:
+	if not pen.has("herd_ages"):
+		pen.herd_ages = herd_ages(pen)
+		pen.next_birth = tick + ANIMAL_GROWTH_TICKS
+	var ages: Array = pen.herd_ages
+	if ages.size() < herd_capacity(pen) and tick >= int(pen.get("next_birth", tick + 1)) \
+			and ages.count(ANIMAL_GROWTH_TICKS) >= 2:
+		ages.append(0)
+		pen.next_birth = tick + (90 if pen.kind == "chicken_pen" else ANIMAL_GROWTH_TICKS)
+	for i in ages.size():
+		if int(ages[i]) < ANIMAL_GROWTH_TICKS:
+			ages[i] = int(ages[i]) + 1
+
+
+func advance_animal_job(pen: Dictionary) -> void:
+	var left := int(pen.get("animal_work", 0))
+	if left <= 0:
+		return
+	pen.animal_work = left - 1
+	pen.animal_work_tick = tick
+	if left == 1:
+		var recipe: Dictionary = ANIMAL_JOBS[pen.kind]
+		var product: String = recipe.product
+		if not product.is_empty():
+			stock[product] += int(recipe.amount)
+		pen.animal_job_done = true
+
+
 func produce(buildings: Array[String]) -> void:
 	if extraction.leased("mine") and extraction_problem("mine") == "":
 		extraction.mine_step()
@@ -1600,6 +1983,11 @@ func produce(buildings: Array[String]) -> void:
 	var services := 0
 	for id: String in buildings:
 		var p: Dictionary = plots[id]
+		if p.kind in ANIMAL_JOBS:
+			if not p.has("pen_pieces") or not pen_boundary(p).is_empty():
+				advance_herd(p)
+				advance_animal_job(p)
+			continue
 		if not p.powered and int(TYPES.get(p.kind, [0, 0])[1]) > 0:
 			continue
 		if p.kind == "house":
@@ -1644,7 +2032,7 @@ func produce(buildings: Array[String]) -> void:
 				services += 1
 	if tick % 30 == 0 and residents > 0:
 		if food_service:
-			stock.crop -= 1
+			consume_crops(1)
 		stock.cash += residents * (3 if food_service else 1) + mini(services, residents) * 3
 
 
@@ -2038,7 +2426,7 @@ func harvest(id: String) -> String:
 	var fertilizer := int(stock.fertilizer > 0)
 	if stock.fuel < fuel:
 		return "الجرار يحتاج وقودًا."
-	var yield_amount := 12 + fertilizer * 8 + (4 if p.kind == "cornfield" else 0)
+	var yield_amount := int(CROP_YIELDS[p.kind]) + fertilizer * 8
 	if stock.crop + undelivered_grain() + yield_amount > GRAIN_STORAGE_LIMIT:
 		return "مخزن المحاصيل ممتلئ."
 	stock.fuel -= fuel
@@ -2069,10 +2457,7 @@ func collect_field_grain(id: String, completed_beds := FARM_BED_COUNT) -> void:
 		else:
 			plot.growth = 0
 			plot.erase("seed_bed_seconds")
-			if plot.get("automatic", false):
-				plot.planted = false
-			else:
-				plot.erase("planted")
+			plot.planted = false
 			standing_grain.erase(id)
 	if completed_beds == FARM_BED_COUNT:
 		waiting_grain.erase(id)
@@ -2168,6 +2553,8 @@ func advance_grain_delivery(silos: Array[String]) -> void:
 			grain_road_stop = cells[-1]
 			if grain_stop == grain_silo:
 				stock.crop += grain_cargo
+				for kind: String in CROP_KINDS:
+					stock["crop_" + kind] = crop_amount(kind) + int(grain_manifest.get(kind, 0))
 				stock.crop_residue += grain_cargo / 3
 				grain_cargo = 0
 				grain_manifest.clear()
@@ -2244,7 +2631,7 @@ func schedule_field_pickup(trip: Dictionary, first_bed: int) -> void:
 
 func upgrade_irrigation(id: String) -> String:
 	var p: Dictionary = plots[id]
-	if p.kind not in ["field", "cornfield"] or not active(id):
+	if p.kind not in CROP_KINDS or not active(id):
 		return "اختَر حقل مكتمل."
 	if p.get("irrigation", false):
 		return "الري مطوّر في هذا الحقل."
@@ -2267,6 +2654,29 @@ func upgrade(id: String) -> String:
 	return "المضخة تنتج الآن %d لتر/ثانية." % (2 + level)
 
 
+func crop_amount(kind: String) -> int:
+	return int(stock.get("crop_" + kind, 0))
+
+
+func unclassified_crops() -> int:
+	var amount := int(stock.crop)
+	for kind: String in CROP_KINDS:
+		amount -= crop_amount(kind)
+	return maxi(0, amount)
+
+
+func consume_crops(amount: int) -> void:
+	var remaining := maxi(0, amount - unclassified_crops())
+	for kind: String in CROP_KINDS:
+		if remaining == 0:
+			break
+		var available := crop_amount(kind)
+		var consumed := mini(available, remaining)
+		stock["crop_" + kind] = available - consumed
+		remaining -= consumed
+	stock.crop -= amount
+
+
 func sell(kind: String) -> String:
 	var rates := {"oil": 2, "fuel": 4, "ore": 3, "crop": 3, "goods": 6}
 	var reserve := 15 if kind == "fuel" else 0
@@ -2279,6 +2689,8 @@ func sell(kind: String) -> String:
 			take_tank_oil(id, oil_tank_amount(id))
 		stock.oil -= recovered_crude
 		recovered_crude = 0
+	elif kind == "crop":
+		consume_crops(units)
 	else:
 		stock[kind] -= units
 	stock.cash += revenue
@@ -2299,7 +2711,10 @@ func market_trade(id: String, kind: String) -> String:
 	if units == 0:
 		return "ماكو بضاعة للبيع."
 	var revenue := units * int(rates[kind])
-	stock[kind] -= units
+	if kind == "crop":
+		consume_crops(units)
+	else:
+		stock[kind] -= units
 	stock.cash += revenue
 	return "بعت %d وحدة في السوق مقابل %d دولارًا." % [units, revenue]
 
@@ -2332,6 +2747,7 @@ func snapshot(checkpoint: int, copy_for_autosave := false) -> Dictionary:
 func restore(data: Dictionary) -> void:
 	tick = int(data.get("tick", 0))
 	battery_power_flow.clear()
+	road_access_cache.clear()
 	var migrating_roads := not data.has("legacy_starter_road")
 	legacy_starter_road = bool(data.get("legacy_starter_road", false))
 	# Defaults reserve new sites after the older save's buildings and zones are merged.
@@ -2345,11 +2761,17 @@ func restore(data: Dictionary) -> void:
 	restore_grain(data.get("grain", {}))
 	for key in stock:
 		stock[key] = int(data.stock.get(key, stock[key]))
+	for kind: String in CROP_KINDS:
+		var key := "crop_" + kind
+		stock[key] = maxi(0, int(data.stock.get(key, 0)))
 	if not data.stock.has("crop_residue"):
 		stock.crop_residue = int(stock.crop) / 3
 	for key in plots:
 		if data.plots.has(key):
 			plots[key].merge(data.plots[key], true)
+			if plots[key].kind == "pug_pen":
+				plots[key].kind = ""
+				plots[key].work = 0
 			if placement_offset_for(plots[key]) == Vector2.INF:
 				plots[key].erase("placement_offset")
 			if migrating_roads and (plots[key].kind not in ["", "hub", "mine_site", "oilfield_site"] or plots[key].get("zone", "") != ""):
@@ -2357,6 +2779,10 @@ func restore(data: Dictionary) -> void:
 			for field in ["work", "reserve", "growth", "stored_water"]:
 				if plots[key].has(field):
 					plots[key][field] = int(plots[key][field])
+			if plots[key].kind in ANIMAL_PENS and plots[key].get("herd_ages") is Array:
+				var ages: Array = plots[key].herd_ages
+				for index in ages.size():
+					ages[index] = clampi(int(ages[index]), 0, ANIMAL_GROWTH_TICKS)
 			if plots[key].kind == "water_tank":
 				plots[key].stored_water = clampi(water_tank_level(key), 0, WATER_TANK_CAPACITY)
 			if plots[key].kind == "battery":
@@ -2446,7 +2872,7 @@ func restore_grain(saved: Dictionary) -> void:
 	grain_cargo = maxi(0, int(saved.get("cargo", 0)))
 	var saved_manifest: Dictionary = saved.get("manifest", {})
 	var unclassified := grain_cargo
-	for kind: String in ["field", "cornfield"]:
+	for kind: String in CROP_KINDS:
 		var quantity := clampi(int(saved_manifest.get(kind, 0)), 0, unclassified)
 		if quantity > 0:
 			grain_manifest[kind] = quantity

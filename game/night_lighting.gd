@@ -14,6 +14,8 @@ var amount := 0.0
 var static_budget := 7
 var vehicle_budget := 3
 var lamp_scene: PackedScene
+var lamp_parts: Array = []
+var lamp_chunks: Dictionary = {}
 var street_lamps: Dictionary = {}
 var materials: Dictionary = {}
 var fixed_lights: Array[OmniLight3D] = []
@@ -138,30 +140,95 @@ func sync_streets(roads: Dictionary, legacy: bool) -> void:
 		if street_lamps.has(key):
 			continue
 		var placement: Array = placements[key]
-		var fixture := add_lamp(placement[0], placement[1], .35, false)
+		var fixture := add_lamp(placement[0], placement[1], .35, false, false)
 		if fixture != null:
 			street_lamps[key] = [placement, fixture]
+	sync_lamp_chunks(placements)
 
 
-func add_lamp(at: Vector3, toward: Vector3, scale_factor: float, bridge: bool) -> Node3D:
+func ensure_lamp_parts() -> void:
+	if not lamp_parts.is_empty():
+		return
 	if lamp_scene == null:
 		lamp_scene = load(STREET_LIGHT_PATH) as PackedScene
 	if lamp_scene == null:
-		return null
+		return
+	var probe := Node3D.new()
+	add_child(probe)
+	var pole := lamp_scene.instantiate() as Node3D
+	probe.add_child(pole)
+	pole.scale = Vector3.ONE * .35
+	var inverse := probe.global_transform.affine_inverse()
+	for child in probe.find_children("*", "MeshInstance3D", true, false):
+		var part := child as MeshInstance3D
+		if part.mesh == null:
+			continue
+		var mesh := part.mesh.duplicate() as Mesh
+		for index in mesh.get_surface_count():
+			var glass := part.get_active_material(index) as StandardMaterial3D
+			if glass != null and glass.resource_name == "Light":
+				mesh.surface_set_material(index, emissive_variant(glass, "lantern"))
+			elif glass != null:
+				mesh.surface_set_material(index, glass)
+		lamp_parts.append([mesh, inverse * part.global_transform])
+	probe.free()
+
+
+func sync_lamp_chunks(placements: Dictionary) -> void:
+	ensure_lamp_parts()
+	for chunk_node: Node3D in lamp_chunks.values():
+		chunk_node.hide()
+		chunk_node.queue_free()
+	lamp_chunks.clear()
+	if lamp_parts.is_empty() or placements.is_empty():
+		return
+	var groups: Dictionary = {}
+	for placement: Array in placements.values():
+		var at: Vector3 = placement[0]
+		var toward: Vector3 = placement[1]
+		var chunk := Vector2i(floori(at.x / 56.0), floori(at.z / 56.0))
+		var list: Array = groups.get_or_add(chunk, [])
+		list.append(Transform3D(Basis(Vector3.UP, atan2(toward.x, toward.z)), at))
+	for chunk: Vector2i in groups:
+		var holder := Node3D.new()
+		holder.name = "LampChunk_%d_%d" % [chunk.x, chunk.y]
+		add_child(holder)
+		lamp_chunks[chunk] = holder
+		var xforms: Array = groups[chunk]
+		for part_info: Array in lamp_parts:
+			var local: Transform3D = part_info[1]
+			var batch := MultiMesh.new()
+			batch.transform_format = MultiMesh.TRANSFORM_3D
+			batch.mesh = part_info[0]
+			batch.instance_count = xforms.size()
+			for i in xforms.size():
+				batch.set_instance_transform(i, (xforms[i] as Transform3D) * local)
+			var inst := MultiMeshInstance3D.new()
+			inst.multimesh = batch
+			holder.add_child(inst)
+
+
+func add_lamp(at: Vector3, toward: Vector3, scale_factor: float, bridge: bool, include_mesh := true) -> Node3D:
+	if include_mesh:
+		if lamp_scene == null:
+			lamp_scene = load(STREET_LIGHT_PATH) as PackedScene
+		if lamp_scene == null:
+			return null
 	var fixture := Node3D.new()
 	fixture.name = "BridgeLamp" if bridge else "StreetLamp"
 	add_child(fixture)
 	fixture.position = at
 	fixture.rotation.y = atan2(toward.x, toward.z)
-	var pole := lamp_scene.instantiate() as Node3D
-	fixture.add_child(pole)
-	pole.scale = Vector3.ONE * scale_factor
-	for child in fixture.find_children("*", "MeshInstance3D", true, false):
-		var mesh := child as MeshInstance3D
-		for index in mesh.mesh.get_surface_count():
-			var glass := mesh.get_active_material(index) as StandardMaterial3D
-			if glass != null and glass.resource_name == "Light":
-				mesh.set_surface_override_material(index, emissive_variant(glass, "lantern"))
+	if include_mesh:
+		var pole := lamp_scene.instantiate() as Node3D
+		fixture.add_child(pole)
+		pole.scale = Vector3.ONE * scale_factor
+		for child in fixture.find_children("*", "MeshInstance3D", true, false):
+			var mesh := child as MeshInstance3D
+			for index in mesh.mesh.get_surface_count():
+				var glass := mesh.get_active_material(index) as StandardMaterial3D
+				if glass != null and glass.resource_name == "Light":
+					mesh.set_surface_override_material(index, emissive_variant(glass, "lantern"))
 	# The arm and the lamp lens of this asset point along its local +Z axis.
 	var position := Vector3(0, 6.28, 2.35) * scale_factor
 	var pool := add_pool(fixture, position, Color("#ffbc80") if bridge else Color("#ffd19b"),

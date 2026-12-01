@@ -1,5 +1,10 @@
 extends RefCounted
 
+const LIVESTOCK_LOAD_SECONDS := 16
+const LIVESTOCK_UNLOAD_SECONDS := 11
+const LIVESTOCK_PRICES := {"cow_pen": 95, "sheep_pen": 55, "horse_pen": 125,
+	"llama_pen": 75, "zebra_pen": 110, "chicken_pen": 18}
+
 const Data = preload("res://game/industry.gd")
 const Extraction = preload("res://game/extraction_state.gd")
 
@@ -98,11 +103,21 @@ func advance(city, buildings: Array[String]) -> void:
 		mine_retry_tick = 0
 		oil_retry_tick = 0
 		fuel_retry_tick = 0
+	var livestock_dispatched := false
 	for key: String in jobs.keys():
 		if key == "oil":
 			advance_oil_truck(city, jobs[key], oil_tanks)
 		elif jobs[key].kind == "fuel":
 			advance_fuel_truck(city, key, jobs[key])
+		elif jobs[key].kind == "livestock":
+			var order: Dictionary = jobs[key]
+			if livestock_dispatched:
+				order.queued = true
+				continue
+			livestock_dispatched = true
+			if order.erase("queued"):
+				order.road_version = -1
+			advance_livestock_sale(city, key, order)
 		else:
 			advance_job(city, key, jobs[key])
 	for id: String in refineries:
@@ -428,6 +443,103 @@ func start_leg(city, job: Dictionary, from: String, to: String, path: Array[Vect
 	job.travel = travel
 	job.arrival = city.tick + travel
 	job.finish = int(job.arrival) + 2
+
+
+func schedule_livestock_sale(city, pen_id: String, purchase := false) -> String:
+	var key := "livestock:" + pen_id
+	if jobs.has(key):
+		return "شاحنة المواشي بهذا الطلب."
+	var pen: Dictionary = city.plots[pen_id]
+	if not city.operating(pen_id) or (pen.has("pen_pieces") and city.pen_boundary(pen).is_empty()):
+		return "جهّز الحظيرة ووصلها بالطريق."
+	if int(pen.get("animal_work", 0)) > 0:
+		return "خلّي الراعي يكمّل شغله قبل التحميل."
+	if purchase and city.herd_ages(pen).size() >= city.herd_capacity(pen):
+		return "الحظيرة وصلت سعتها."
+	if not purchase and city.herd_ages(pen).count(city.ANIMAL_GROWTH_TICKS) < 3:
+		return "تحتاج ثلاثة حيوانات بالغة حتى تبيع واحد وتبقي زوج للتكاثر."
+	for id: String in city.plots:
+		if city.plots[id].kind != "market" or not city.operating(id):
+			continue
+		var route: Array[Vector2i] = city.freight_route(id, pen_id)
+		if route.is_empty():
+			continue
+		var price := livestock_purchase_price(pen.kind) if purchase else 0
+		if purchase and not city.pay(price):
+			return "الرصيد ما يكفي لشراء الحيوان."
+		var job := {"kind": "livestock", "home": pen_id, "buyer": id, "species": pen.kind,
+			"phase": "purchase" if purchase else "pickup", "cargo": {}, "orders": [], "price": price}
+		for existing: Dictionary in jobs.values():
+			if existing.kind == "livestock":
+				job.queued = true
+				break
+		start_leg(city, job, id, pen_id, route)
+		job.finish = int(job.arrival) + (LIVESTOCK_UNLOAD_SECONDS if purchase else LIVESTOCK_LOAD_SECONDS)
+		jobs[key] = job
+		if job.get("queued", false):
+			return "انضاف الطلب للدور. الشاحنة تطلع بعد ما تكمّل الرحلة الحالية."
+		return "شاحنة السوق جايبة الحيوان للحظيرة." if purchase else "طلعت شاحنة المواشي من السوق."
+	return "ماكو سوق شغّال واصل للحظيرة."
+
+
+static func livestock_purchase_price(kind: String) -> int:
+	return ceili(int(LIVESTOCK_PRICES[kind]) * 1.25)
+
+
+func advance_livestock_sale(city, key: String, job: Dictionary) -> void:
+	var pen: Dictionary = city.plots[job.home]
+	if job.phase in ["pickup", "purchase"] and (pen.kind != job.species
+			or (pen.has("pen_pieces") and city.pen_boundary(pen).is_empty())):
+		city.stock.cash += int(job.get("price", 0))
+		jobs.erase(key)
+		return
+	if job.phase == "purchase" and not city.operating(job.home):
+		return
+	if job.phase == "pickup" and not city.operating(job.home):
+		jobs.erase(key)
+		return
+	if int(job.road_version) != city.street_revision or job.cells.is_empty():
+		var route: Array[Vector2i] = city.freight_route(job.from, job.to)
+		if route.is_empty():
+			job.cells = route
+			return
+		start_leg(city, job, job.from, job.to, route)
+		if job.phase == "pickup":
+			job.finish = int(job.arrival) + LIVESTOCK_LOAD_SECONDS
+		elif job.phase == "purchase":
+			job.finish = int(job.arrival) + LIVESTOCK_UNLOAD_SECONDS
+	if city.tick < int(job.finish):
+		return
+	if job.phase == "purchase_return":
+		jobs.erase(key)
+		return
+	if job.phase == "purchase":
+		var ages: Array = city.herd_ages(pen)
+		if ages.size() < city.herd_capacity(pen):
+			ages.append(city.ANIMAL_GROWTH_TICKS)
+			pen.herd_ages = ages
+			if ages.size() == 2:
+				pen.next_birth = city.tick + city.ANIMAL_GROWTH_TICKS
+		else:
+			city.stock.cash += int(job.price)
+		job.phase = "purchase_return"
+		start_leg(city, job, job.home, job.buyer, city.freight_route(job.home, job.buyer))
+		return
+	if job.phase == "pickup":
+		var ages: Array = city.herd_ages(pen)
+		var adult := ages.rfind(city.ANIMAL_GROWTH_TICKS)
+		if adult < 0:
+			jobs.erase(key)
+			return
+		ages.remove_at(adult)
+		pen.herd_ages = ages
+		job.phase = "delivery"
+		start_leg(city, job, job.home, job.buyer, city.freight_route(job.home, job.buyer))
+		return
+	if city.plots[job.buyer].kind != "market" or not city.operating(job.buyer):
+		return
+	city.stock.cash += int(LIVESTOCK_PRICES[job.species])
+	jobs.erase(key)
 
 
 func advance_job(city, key: String, job: Dictionary) -> void:
